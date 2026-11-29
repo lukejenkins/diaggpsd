@@ -16,11 +16,14 @@ Supports two input formats:
   to parsed JSONL in one command.
 
 Usage:
-    python3 dlf_to_jsonl.py capture.dlf output.jsonl
-    python3 dlf_to_jsonl.py --format bin --verify-crc raw.bin output.jsonl
-    python3 dlf_to_jsonl.py - output.jsonl          # read DLF from stdin
-    python3 dlf_to_jsonl.py capture.dlf -            # write JSONL to stdout
-    diaggulp.py /dev/ttyUSB2 | python3 dlf_to_jsonl.py --format bin --verify-crc - -
+    diaggpsd-dlf-to-jsonl capture.dlf output.jsonl
+    diaggpsd-dlf-to-jsonl --format bin --verify-crc raw.bin output.jsonl
+    diaggpsd-dlf-to-jsonl - output.jsonl          # read DLF from stdin
+    diaggpsd-dlf-to-jsonl capture.dlf -            # write JSONL to stdout
+    diaggulp /dev/ttyUSB2 | diaggpsd-dlf-to-jsonl --format bin --verify-crc - -
+
+(From a source checkout, run ``python dlf_to_jsonl.py`` in place of
+``diaggpsd-dlf-to-jsonl``.)
 
 The --verify-crc flag only applies to raw HDLC input and validates
 CRC-16/CCITT on each frame before parsing.  Frames with bad CRC are
@@ -69,8 +72,8 @@ _read_chunks = read_chunks
 # ---------------------------------------------------------------------------
 
 def main() -> int:
+    # No hard-coded prog: --help names the console script it was run as.
     parser = argparse.ArgumentParser(
-        prog="dlf_to_jsonl.py",
         description=__doc__,
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )

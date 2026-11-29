@@ -25,6 +25,28 @@ from diaggrok.parsers.diag_0x1476 import *         # noqa: F401,F403
 from diaggrok.parsers.diag_0x14d8 import *         # noqa: F401,F403
 # gnss_galileo.py was renamed to its per-code module in commit 8e9152ef5:
 from diaggrok.parsers.diag_0x1886 import *         # noqa: F401,F403
+# Second-band measurement reports: Galileo E5a and BeiDou B2a, each
+# on its own log code (the firmware logs one code per band, not a band field).
+# Imported here so the lazy registry resolves them without the sweep.
+from diaggrok.parsers.diag_0x1c60 import *         # noqa: F401,F403
+# 0x1C5F is optional: a diaggrok release that does not ship its parser
+# must not take diaggpsd down at import. Without it, B2a stays out of the SKY
+# report and the L1 view is unchanged. Only the missing module itself is
+# tolerated; any other import failure inside it is a real bug and raises.
+try:
+    from diaggrok.parsers.diag_0x1c5f import *     # noqa: F401,F403
+    HAVE_BDS_B2A = True
+except ModuleNotFoundError as _exc:
+    if _exc.name != "diaggrok.parsers.diag_0x1c5f":
+        raise
+    HAVE_BDS_B2A = False
+
+    class Diag0x1C5F:  # type: ignore[no-redef]
+        """Placeholder: this diaggrok has no 0x1C5F parser, so no decoded
+        record is ever an instance and every isinstance() check is False."""
+
+    class Diag0x1C5Fv0901:  # type: ignore[no-redef]
+        """Placeholder for the v0x0901 slot class; see Diag0x1C5F."""
 import diaggrok
 from diaggrok.registry import parse as dispatch    # noqa: F401
 
@@ -79,3 +101,8 @@ parse_glonass_measurement_report = parse_0x1480     # noqa: F405
 # gnss_galileo.py rename (tier-1 batch 10):
 GalileoMeasurementReport = Diag0x1886               # noqa: F405
 parse_galileo_measurement_report = parse_0x1886     # noqa: F405
+# Second-band reports. 0x1C5F has two wire versions with different
+# slot classes: v0x00 (SDX55, az/el in radians) and v0x01 (SDX62/65, degrees).
+GalileoE5aMeasurementReport = Diag0x1C60            # noqa: F405
+BeidouB2aMeasurementReport = Diag0x1C5F             # noqa: F405
+BeidouB2aMeasurementReportV1 = Diag0x1C5Fv0901      # noqa: F405

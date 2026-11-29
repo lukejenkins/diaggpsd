@@ -17,7 +17,7 @@ works where no kernel GPS driver or NMEA port is exposed.
 
 ## Layout
 
-diaggpsd is one Python package, `diaggpsd`, under `src/diaggpsd/`. Its
+diaggpsd is one Python package, `diaggpsd`, under [`src/diaggpsd/`](https://github.com/lukejenkins/diaggpsd/tree/main/src/diaggpsd). Its
 console commands (`diaggpsd`, `diaggpsd-diag-setup`, `diaggpsd-dlf-to-jsonl`,
 `diaggpsd-dump-pos-report`, `diaggpsd-gnss-compare`) are the supported way to
 run it; `python -m diaggpsd` starts the daemon too. The modules:
@@ -57,8 +57,8 @@ pip install "diaggpsd[serial]"   # + the live AT-port path (pyserial)
 ```
 
 diaggrok and diagmunge come from PyPI with it. Each PyPI version is the same
-code as the GitHub tag of the same number (`diaggpsd==2026.11.8` is tag
-`v2026.11.8`). From a clone, `pip install .` works the same way.
+code as the GitHub tag of the same number (`diaggpsd==2026.11.28` is tag
+`v2026.11.28`). From a clone, `pip install .` works the same way.
 
 Requires Python 3.11+.
 

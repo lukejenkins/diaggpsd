@@ -1,6 +1,6 @@
 [project]
 name = "diaggpsd"
-version = "2026.11.8.post1"
+version = "2026.11.28"
 description = "Live GNSS from a Qualcomm modem's DIAG stream — serves gpsd clients and writes RINEX"
 license = "Apache-2.0"
 requires-python = ">=3.11"
@@ -36,8 +36,8 @@ classifiers = [
 # rejects direct-URL deps. Release order: diaggrok and diagmunge must be on
 # PyPI before this package is uploaded.
 dependencies = [
-    "diaggrok>=2026.11.8",
-    "diagmunge>=2026.11.8",
+    "diaggrok>=2026.11.28",
+    "diagmunge>=2026.11.28",
 ]
 
 [project.optional-dependencies]

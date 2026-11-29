@@ -25,6 +25,7 @@ import logging
 import math
 import socket
 import threading
+import time
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
@@ -78,6 +79,14 @@ class GpsdServer:
         self._hdop: float | None = None
         self._vdop: float | None = None
         self._pdop: float | None = None
+
+        # Latest satellite list per measurement source (one log code, or one
+        # OEM DRE constellation), stamped with time.monotonic(). Each SKY
+        # carries the union of the sources seen within SKY_SOURCE_TTL_S, so a
+        # per-band report (E5a, B2a) adds to the L1 view instead of replacing
+        # it: a gpsd client treats every SKY as the whole sky.
+        self._sky_sources: dict[object, tuple[float, list[dict]]] = {}
+        self._clock = time.monotonic
 
     def start(self) -> None:
         """Start the server in a background accept thread."""
@@ -278,23 +287,98 @@ class GpsdServer:
         4: _GNSSID_BEIDOU,
     }
 
+    # A source's satellites stay in the merged SKY this long after its last
+    # report. Every measurement report diaggpsd reads is 1 Hz, so 2.5 s rides
+    # out one dropped epoch and still clears a band the receiver stops logging.
+    SKY_SOURCE_TTL_S = 2.5
+
+    # Second-band reports. sigid is gpsd's u-blox 9/10 numbering
+    # (gps.h satellite_t): Galileo 4 = E5aQ, BeiDou 7 = B2ap, the pilot
+    # components. 0x1C5F is grounded against the B2a pilot (RTCM MSM7 cell
+    # '5P'); the firmware's E5a print does not name a component, and
+    # the pilot is what a receiver tracks, so 0x1C60 is labelled E5aQ.
+    # gpsd numbers PRNs 301..336 (Galileo) and 401..463 (BeiDou), with svid
+    # the bare satellite number, as real gpsd 3.27 SKY output does.
+    _SECOND_BAND = {
+        'Diag0x1C60': (_GNSSID_GALILEO, 4, 300),
+        'Diag0x1C5F': (_GNSSID_BEIDOU, 7, 400),
+        'Diag0x1C5Fv0901': (_GNSSID_BEIDOU, 7, 400),
+    }
+
     def push_sky(self, meas) -> None:
-        """Convert a measurement report to a SKY message and push to all watchers.
+        """Merge a measurement report into the sky view and push one SKY.
 
-        Accepts GpsMeasurementReport, GlonassMeasurementReport, or
-        OemdreMeasurementReport. Uses DOP values from the most recent
-        push_position() call.
+        Accepts GpsMeasurementReport, GlonassMeasurementReport,
+        OemdreMeasurementReport, and the second-band reports 0x1C60 (Galileo
+        E5a) and 0x1C5F (BeiDou B2a, both versions). Uses DOP values from the
+        most recent push_position() call.
 
-        A satellite is considered "used" if its carrier_noise > 0 and the
+        The SKY carries every source reported within SKY_SOURCE_TTL_S, so the
+        L1 and second-band entries for one satellite appear side by side,
+        told apart by ``sigid`` as in gpsd's own multi-band output.
+
+        An L1 satellite is "used" if its carrier_noise > 0 and the
         measurementNotUsable bit (bit 13) is not set in measurement_status.
+        Second-band entries are always ``used: false``: whether the engine
+        puts E5a / B2a into its fix is not decoded, and the L1 entry already
+        carries that satellite's usage.
         """
+        source_sats = self._sky_source_sats(meas)
+        if source_sats is None:
+            return
+        key, sats = source_sats
+        now = self._clock()
+        self._sky_sources[key] = (now, sats)
+        for k in [k for k, (t, _) in self._sky_sources.items()
+                  if now - t > self.SKY_SOURCE_TTL_S]:
+            del self._sky_sources[k]
+
+        sky: dict = {'class': 'SKY'}
+        for key, val in (('hdop', self._hdop), ('vdop', self._vdop),
+                         ('pdop', self._pdop)):
+            if val is not None:
+                sky[key] = val
+        sky['satellites'] = [s for _, sats in self._sky_sources.values()
+                             for s in sats]
+        self._push_to_watchers(sky)
+
+    def _sky_source_sats(self, meas) -> tuple[object, list[dict]] | None:
+        """(source key, gpsd satellite dicts) for one report, or None to skip it."""
         from .gnss_packets import OemdreMeasurementReport
-        sats = []
+        sats: list[dict] = []
+
+        band = self._SECOND_BAND.get(type(meas).__name__)
+        if band is not None:
+            gnssid, sigid, prn_base = band
+            for sv in meas.inner_records:
+                n = sv.prn
+                if not 1 <= n <= 63:
+                    continue  # empty or padding slot
+                if hasattr(sv, 'azimuth_deg'):     # 0x1C5F v0x01
+                    az_deg, el_deg = sv.azimuth_deg, sv.elevation_deg
+                else:
+                    az_deg = math.degrees(sv.azimuth_rad)
+                    el_deg = math.degrees(sv.elevation_rad)
+                sat = {
+                    'PRN': prn_base + n,
+                    'gnssid': gnssid,
+                    'svid': n,
+                    'sigid': sigid,
+                    'ss': round(sv.cno_db_hz, 1),
+                    'used': False,
+                }
+                # A slot whose direction is not known yet logs az 0 / el -90
+                # (seen on EM9190 0x1C60); gpsd omits unknown az / el.
+                if el_deg > -89.9:
+                    sat['az'] = round(az_deg, 1)
+                    sat['el'] = round(el_deg, 1)
+                sats.append(sat)
+            return (gnssid, sigid), sats
 
         if isinstance(meas, OemdreMeasurementReport):
             gnssid = self._OEMDRE_SEQ_TO_GNSSID.get(meas.seq_num)
             if gnssid is None:
-                return  # Unknown constellation (L5 candidates)
+                return None  # Unknown constellation (L5 candidates): no change
             for sv in meas.svs:
                 used = bool(sv.carrier_noise > 0
                             and not (sv.measurement_status & (1 << 13)))
@@ -329,11 +413,11 @@ class GpsdServer:
                 else:
                     sat['gnssid'] = self._GNSSID_GPS
                 sats.append(sat)
+            from .gnss_packets import GlonassMeasurementReport
+            gnssid = (self._GNSSID_GLONASS
+                      if isinstance(meas, GlonassMeasurementReport)
+                      else self._GNSSID_GPS)
 
-        sky: dict = {'class': 'SKY'}
-        for key, val in (('hdop', self._hdop), ('vdop', self._vdop),
-                         ('pdop', self._pdop)):
-            if val is not None:
-                sky[key] = val
-        sky['satellites'] = sats
-        self._push_to_watchers(sky)
+        # One L1 source per constellation: 0x1477 and the OEM DRE GPS block
+        # describe the same signal, so the newer one replaces the older.
+        return (gnssid, None), sats

@@ -144,6 +144,20 @@ def test_every_measurement_report_class_has_an_extractor():
     matched no extractor key, so every RINEX run dropped GLONASS and Galileo.
     """
     names = {getattr(gnss_packets, a).__name__ for a in dir(gnss_packets)
-             if a.endswith("MeasurementReport")}
+             if a.endswith("MeasurementReport") or a.endswith("MeasurementReportV1")}
     assert names, "gnss_packets exposes no *MeasurementReport aliases"
-    assert names <= set(rw._EXTRACTORS), names - set(rw._EXTRACTORS)
+    assert names - _SKY_ONLY <= set(rw._EXTRACTORS), \
+        names - _SKY_ONLY - set(rw._EXTRACTORS)
+
+
+# Second-band reports that feed gpsd SKY but are not RINEX sources yet
+#. A RINEX extractor needs their GST / BDT epoch mapped onto GPS time and,
+# for pseudorange, a clock-bias term that is not yet grounded for 0x1C5F v0x00
+#. An entry here is a deliberate, tracked gap, not a dropped rename:
+# remove it when the extractor lands.
+_SKY_ONLY = frozenset({"Diag0x1C60", "Diag0x1C5F", "Diag0x1C5Fv0901"})
+
+
+def test_sky_only_reports_really_have_no_extractor_yet():
+    """Keeps _SKY_ONLY honest: an entry that gains an extractor must leave it."""
+    assert not _SKY_ONLY & set(rw._EXTRACTORS)

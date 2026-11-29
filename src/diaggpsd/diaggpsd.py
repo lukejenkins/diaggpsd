@@ -54,8 +54,14 @@ from .gnss_packets import (
     PositionReport, GpsMeasurementReport,
     GlonassMeasurementReport, GalileoMeasurementReport,
     OemdreMeasurementReport, OemdreSvPolyReport,
+    GalileoE5aMeasurementReport, BeidouB2aMeasurementReport,
+    BeidouB2aMeasurementReportV1, HAVE_BDS_B2A,
     parse_outer_frame, dispatch,
 )
+
+# Second-band measurement reports routed to gpsd SKY.
+SECOND_BAND_REPORTS = (GalileoE5aMeasurementReport, BeidouB2aMeasurementReport,
+                       BeidouB2aMeasurementReportV1)
 
 
 def _json_default(o):
@@ -109,7 +115,13 @@ PASSIVE_MODES = frozenset({'udp', 'udp-listen', 'broker'})
 # registered diaggrok code (~1,060) and testing each packet against that set
 # was most of diaggpsd's 37 % of a core on a max-mask stream.
 TPV_CODES = frozenset({0x1476})                          # PositionReport
-SKY_CODES = frozenset({0x1477, 0x1480, 0x14DE})          # gpsd SKY sources
+# gpsd SKY sources: L1 GPS / GLONASS / OEM DRE, plus the second-band reports
+# 0x1C60 Galileo E5a and 0x1C5F BeiDou B2a. A modem without a band
+# simply never sends its code; the missing-code warning names it once. 0x1C5F
+# is armed only when this diaggrok ships its parser: arming a code we
+# cannot decode would cost mask bandwidth for records that are then dropped.
+SKY_CODES = frozenset({0x1477, 0x1480, 0x14DE, 0x1C60}
+                      | ({0x1C5F} if HAVE_BDS_B2A else set()))
 RINEX_CODES = frozenset({0x1476, 0x1477, 0x1480, 0x1886, 0x14DE})
 # The JSON stream (stdout / --record / --raw-port) carries every GNSS report
 # diaggpsd decodes: the above plus clock, SV health, ME fix and SV poly.
@@ -581,6 +593,9 @@ def main() -> None:
             elif isinstance(packet, (GpsMeasurementReport, GlonassMeasurementReport)):
                 gpsd_server.push_sky(packet)
             elif isinstance(packet, OemdreMeasurementReport) and packet.svs:
+                gpsd_server.push_sky(packet)
+            elif (isinstance(packet, SECOND_BAND_REPORTS)
+                  and packet.inner_records):
                 gpsd_server.push_sky(packet)
 
         if not need_json:

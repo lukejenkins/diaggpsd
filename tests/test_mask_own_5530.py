@@ -24,7 +24,10 @@ def test_tier1_alone_is_just_the_position_report():
 
 def test_gpsd_adds_the_sky_measurement_reports():
     got = diaggpsd.required_codes(gpsd=True, json_out=False, rinex=False)
-    assert got == {0x1476, 0x1477, 0x1480, 0x14DE}
+    # L1 GPS / GLONASS / OEM DRE, plus Galileo E5a and BeiDou B2a.
+    # B2a (0x1C5F) is armed only when this diaggrok ships its parser.
+    b2a = {0x1C5F} if diaggpsd.HAVE_BDS_B2A else set()
+    assert got == {0x1476, 0x1477, 0x1480, 0x14DE, 0x1C60} | b2a
 
 
 def test_rinex_adds_galileo_measurements():
@@ -36,7 +39,10 @@ def test_every_output_on_is_the_gnss_extended_preset():
     # diagbarf --mask gnss arms GNSS_EXTENDED (via the generated C header), so
     # it must carry everything diaggpsd can consume (spec §3).
     every = diaggpsd.required_codes(gpsd=True, json_out=True, rinex=True)
-    assert tuple(sorted(every)) == GNSS_EXTENDED
+    # Without the 0x1C5F parser diaggpsd consumes one code less; the
+    # preset still carries it, so the invariant holds as a superset.
+    b2a = () if diaggpsd.HAVE_BDS_B2A else (0x1C5F,)
+    assert tuple(sorted(every | set(b2a))) == GNSS_EXTENDED
 
 
 def test_mask_defaults_none_only_for_shared_streams():
