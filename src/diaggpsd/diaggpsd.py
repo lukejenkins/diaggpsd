@@ -19,6 +19,8 @@ Transport modes:
   --diag-port udp-listen:0.0.0.0:12509  Custom bind for the DGE1 stream
   --diag-port broker              Subscribe to a diagbroker on 127.0.0.1:2700
   --diag-port broker:HOST:PORT    Custom diagbroker address
+  --diag-port usb:05c6:f622       Raw libusb DIAG interface, auto-probed
+  --diag-port usb:05c6:f622:2:a1b2c3d4  ...pinned to interface 2 of the unit with iSerial a1b2c3d4
 
 Quick start:
   python3 diag_setup.py --chipset mdm9607 --diag-port /dev/ttyUSB0 --at-port /dev/ttyUSB2
@@ -80,8 +82,13 @@ def parse_diag_port(spec: str) -> tuple[str, str, int]:
     """Parse --diag-port value.
 
     Returns (mode, host, port) where mode is 'serial', 'tcp', 'udp',
-    'udp-listen' or 'broker'.
+    'udp-listen', 'broker' or 'usb'. For 'usb', host is the whole spec (read it
+    with parse_usb_spec); a malformed one raises ValueError here, before any
+    output is opened.
     """
+    if spec == 'usb' or spec.startswith('usb:'):
+        parse_usb_spec(spec)
+        return 'usb', spec, 0
     if spec.startswith('broker'):
         parts = spec.split(':')
         host = parts[1] if len(parts) > 1 else '127.0.0.1'
@@ -105,6 +112,32 @@ def parse_diag_port(spec: str) -> tuple[str, str, int]:
     return 'serial', spec, 0
 
 
+USB_SPEC_FORM = 'usb:VID:PID[:IFACE[:SERIAL]]'
+
+
+def parse_usb_spec(spec: str) -> tuple[int, int, int | None, str | None]:
+    """Parse ``usb:VID:PID[:IFACE[:SERIAL]]`` into (vid, pid, iface, serial).
+
+    VID and PID are hex, with or without ``0x`` (``lsusb`` form). IFACE is a
+    decimal interface number; leave it empty (``usb:05c6:f622::SERIAL``) to have
+    diagmunge probe for the DIAG interface while still choosing the unit by
+    iSerial, which is needed when several units share a VID:PID.
+    """
+    parts = spec.split(':')
+    if parts[0] != 'usb' or not 3 <= len(parts) <= 5:
+        raise ValueError(f"--diag-port {spec!r}: expected {USB_SPEC_FORM}")
+    try:
+        vid, pid = int(parts[1], 16), int(parts[2], 16)
+        iface = int(parts[3]) if len(parts) > 3 and parts[3] != '' else None
+    except ValueError:
+        raise ValueError(f"--diag-port {spec!r}: expected {USB_SPEC_FORM} "
+                         "(VID/PID hex, IFACE decimal)") from None
+    if not (0 <= vid <= 0xFFFF and 0 <= pid <= 0xFFFF):
+        raise ValueError(f"--diag-port {spec!r}: VID and PID are 16-bit ({USB_SPEC_FORM})")
+    serial = parts[4] if len(parts) > 4 and parts[4] != '' else None
+    return vid, pid, iface, serial
+
+
 # Shared streams: the device or a fan-out (diagbarf) owns the log mask, so the
 # default --mask for these is 'none'. Everything else defaults to 'own'. 'tcp'
 # is a diag_socket_log link that dials in to diaggpsd alone, so it stays 'own'.
@@ -124,9 +157,14 @@ SKY_CODES = frozenset({0x1477, 0x1480, 0x14DE, 0x1C60}
                       | ({0x1C5F} if HAVE_BDS_B2A else set()))
 RINEX_CODES = frozenset({0x1476, 0x1477, 0x1480, 0x1886, 0x14DE})
 # The JSON stream (stdout / --record / --raw-port) carries every GNSS report
-# diaggpsd decodes: the above plus clock, SV health, ME fix and SV poly.
+# diaggpsd decodes: the above plus clock, SV health and SV poly.
+# ⛔ NOT 0x14D8: it is LOG_TEMPERATURE_MONITOR_LOG, the thermal log,
+# once misread as "ME position fix". Armed here it streamed thermal readings as
+# lat/lon 0.0 "fixes" (MR1100, MW513U), and on a GNSS-silent part it was the
+# only code that arrived.
+NOT_GNSS_CODES = frozenset({0x14D8})
 JSON_CODES = TPV_CODES | SKY_CODES | RINEX_CODES | frozenset(
-    {0x1478, 0x147B, 0x14D8, 0x14E1})
+    {0x1478, 0x147B, 0x14E1})
 
 # A shared stream whose owner did not arm a required code gets one warning
 # after this long (spec §5), then diaggpsd keeps running.
@@ -256,6 +294,12 @@ def open_diag(mode: str, host: str, port: int, serial_path: str,
     if mode == 'tcp':
         log.info(f"TCP mode: waiting for diag_socket_log on {host}:{port}")
         return DiagClient.from_tcp_server(host=host, port=port)
+    if mode == 'usb':
+        vid, pid, iface, serial = parse_usb_spec(serial_path)
+        log.info(f"libusb mode: {vid:04x}:{pid:04x} iface "
+                 f"{'auto (probed)' if iface is None else iface}"
+                 f"{f' serial {serial}' if serial else ''}")
+        return DiagClient.from_libusb(vid, pid, iface, serial=serial)
     log.info(f"Serial mode: opening {serial_path}")
     return DiagClient.from_serial(port=serial_path)
 
@@ -335,8 +379,10 @@ def build_arg_parser() -> argparse.ArgumentParser:
     )
     p.add_argument(
         '--diag-port', default='/dev/ttyUSB0', metavar='PATH_OR_tcp',
-        help='DIAG transport: serial path, tcp[:host[:port]], udp[:host[:port]] or '
-             'udp-listen[:host[:port]] (default: /dev/ttyUSB0)',
+        help='DIAG transport: serial path, tcp[:host[:port]], udp[:host[:port]], '
+             'udp-listen[:host[:port]], broker[:host[:port]] or '
+             'usb:VID:PID[:IFACE[:SERIAL]] for a raw libusb DIAG interface '
+             '(default: /dev/ttyUSB0)',
     )
     p.add_argument(
         '--gpsd-port', type=int, default=2947, metavar='PORT',
@@ -447,7 +493,11 @@ def main() -> None:
         nmea_sinks.append(nmea.open_sink(spec))
         log.info(f"NMEA output: {spec}")
 
-    mode, net_host, net_port = parse_diag_port(args.diag_port)
+    try:
+        mode, net_host, net_port = parse_diag_port(args.diag_port)
+    except ValueError as exc:
+        log.error(str(exc))
+        sys.exit(2)
     mask_mode = args.mask or default_mask_mode(mode)
     if mode == 'broker' and mask_mode == 'own':
         log.error("--mask own with --diag-port broker: the broker owns the mask; "

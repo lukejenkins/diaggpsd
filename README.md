@@ -137,12 +137,12 @@ both commonly carry the `.dlf` extension but are **not** interchangeable:
 
 | Source | On-disk format | Invocation |
 |--------|----------------|------------|
-| QCSuper (`--dlf`) | DLF records (per-record length/type header) | `dlf_to_jsonl capture.dlf out.jsonl` |
+| DLF writer | DLF records (per-record length/type header) | `dlf_to_jsonl capture.dlf out.jsonl` |
 | raw HDLC dump | 0x7E-delimited HDLC byte stream (no DLF envelope) | `dlf_to_jsonl --format bin --verify-crc capture.dlf out.jsonl` |
 
 Using DLF mode on a raw-HDLC file yields a near-zero parse rate (the 0x7E
-delimiters do not form a valid DLF record header). DLF mode on QCSuper output is
-correct and needs no `--verify-crc` (QCSuper validates CRCs at capture time).
+delimiters do not form a valid DLF record header). DLF mode on a DLF file is
+correct and needs no `--verify-crc` (a DLF record carries no HDLC framing or CRC).
 
 ## GPS lock notes
 
@@ -157,13 +157,6 @@ position; the gpsd server begins pushing TPV at that point.
 `PositionReport`), `SKY` (from GPS/GLONASS measurement reports), and minimal
 `DEVICES` / `POLL` stubs for client compatibility. `TPV.mode`: 1 = no fix,
 2 = 2D, 3 = 3D (Kalman).
-
-## Acknowledgements
-
-Reverse-engineering of Qualcomm DIAG GNSS log records was pioneered by projects
-including openpilot's qcomgpsd, QCSuper, and SCAT. diaggpsd relies on struct
-definitions re-derived clean-room in the `diaggrok` library and stands on the
-documentation those projects contributed to the community.
 
 ## License
 

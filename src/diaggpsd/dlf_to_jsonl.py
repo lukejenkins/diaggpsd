@@ -3,7 +3,7 @@
 
 Supports two input formats:
 
-  **DLF** (default for .dlf files): QCSuper-style record-per-frame files
+  **DLF** (default for .dlf files): record-per-frame files
   with the layout:
       2B  rec_len (total incl header)
       2B  log_code

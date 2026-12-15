@@ -8,16 +8,8 @@ Licensed under the Apache License, Version 2.0. See the LICENSE file
 for the full license text.
 
 ------------------------------------------------------------------------
-Acknowledgements
+gpsd
 ------------------------------------------------------------------------
-
-Reverse-engineering and documentation of DIAG GNSS log records
-was pioneered by projects including openpilot's qcomgpsd, QCSuper, and
-SCAT. diaggpsd does not incorporate their code: the GNSS log-record
-struct definitions it relies on live in the separate diaggrok library and
-were re-derived clean-room there. diaggpsd itself is a first-party
-orchestration layer, but it stands on the reverse-engineering those
-projects contributed to the community.
 
 diaggpsd feeds gpsd clients by speaking the gpsd JSON protocol; it is not
 derived from, and does not replace, the gpsd daemon.
