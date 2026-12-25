@@ -71,7 +71,8 @@ def _doc_commands() -> list[tuple[str, list[str]]]:
         for span in re.findall(r"`([^`\n]*diaggpsd\.py[^`\n]*)`", path.read_text()):
             span = re.split(r"\s(?:\||&&|;|>)\s?", span, maxsplit=1)[0]
             argv = shlex.split(span.split("diaggpsd.py", 1)[1])
-            cmds.append((path.name, argv))
+            if argv:            # else the file is only being named
+                cmds.append((path.name, argv))
     return cmds
 
 

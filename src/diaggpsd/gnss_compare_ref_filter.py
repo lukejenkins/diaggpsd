@@ -14,6 +14,8 @@ This tool:
   2. Filters the DIAG PositionReport epochs to those seconds.
   3. Re-emits position-accuracy deltas over the salvaged epoch set,
      one capture at a time, plus a cross-capture comparison table.
+     The scored DIAG fix is chosen as in gnss_compare: the combined fix
+     (pos_source 8), else the Kalman fix (2).
 
 Per-signal C/N0 deltas via MSM7 are not computed here; the existing
 gnss_compare.py covers that path and can be re-run with the filtered
@@ -42,9 +44,10 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 
-# Reuse gnss_compare helpers — gps_to_utc + haversine_m + _find_closest.
+# Reuse gnss_compare helpers, including its choice of the fix to score.
 pass  # package layout: no sys.path self-insert
-from .gnss_compare import gps_to_utc, haversine_m  # noqa: E402
+from .gnss_compare import gps_to_utc, haversine_m, pos_source_label  # noqa: E402
+from .gnss_compare import positions_by_source, scored_source  # noqa: E402
 
 
 # --- constellation detection ------------------------------------------------
@@ -157,27 +160,20 @@ def label_reference_epochs(gpsd_path: Path) -> dict[int, RefEpoch]:
 
 # --- DIAG position loading --------------------------------------------------
 
-def load_diag_positions(diag_path: Path) -> list[dict]:
-    """Load PositionReport rows from a DIAG JSONL and attach a UTC epoch."""
-    out: list[dict] = []
-    for obj in _open_jsonl(diag_path):
-        # Parser renamed to Diag0x1476; accept both for
-        # JSON files written before/after the rename.
-        if obj.get('type') not in ('PositionReport', 'Diag0x1476'):
-            continue
-        # Match gnss_compare.py: only pos_source == 2 (Kalman ME) is used
-        # for accuracy comparison. Seed fixes (pos_source 1) pull mean up.
-        if obj.get('pos_source') != 2:
-            continue
-        week = obj.get('gps_week')
-        tow_ms = obj.get('gps_tow_ms')
-        if week is None or tow_ms is None:
-            continue
-        utc = gps_to_utc(week, tow_ms)
-        obj['_utc_second'] = int(utc.timestamp())
-        obj['_utc'] = utc
-        out.append(obj)
-    return out
+def load_diag_positions(diag_path: Path) -> tuple[int | None, list[dict]]:
+    """The scored pos_source and its PositionReport rows, each epoch once, with
+    a UTC epoch attached."""
+    # Parser renamed to Diag0x1476; accept both for
+    # JSON files written before/after the rename.
+    by_source = positions_by_source(
+        obj for obj in _open_jsonl(diag_path)
+        if obj.get('type') in ('PositionReport', 'Diag0x1476'))
+    source = scored_source(by_source)
+    out = by_source.get(source, [])
+    for obj in out:
+        obj['_utc'] = gps_to_utc(obj['gps_week'], obj['gps_tow_ms'])
+        obj['_utc_second'] = int(obj['_utc'].timestamp())
+    return source, out
 
 
 # --- gpsd TPV loading (for distance calc) -----------------------------------
@@ -200,6 +196,7 @@ def load_gpsd_tpv(gpsd_path: Path) -> list[dict]:
 @dataclass
 class CaptureResult:
     label: str
+    pos_source: int | None = None
     epochs_total: int = 0
     epochs_dropped_no_ref_match: int = 0
     epochs_dropped_ref_single_const: int = 0
@@ -237,7 +234,7 @@ def evaluate_capture(label: str, capture_dir: Path) -> CaptureResult:
     diag_path = _locate(capture_dir, 'em7511_diag_parsed.jsonl')
 
     ref_labels = label_reference_epochs(gpsd_path)
-    diag_positions = load_diag_positions(diag_path)
+    pos_source, diag_positions = load_diag_positions(diag_path)
     tpvs = load_gpsd_tpv(gpsd_path)
 
     # Index TPVs by second for O(1) lookup, with ±1s tolerance.
@@ -245,7 +242,7 @@ def evaluate_capture(label: str, capture_dir: Path) -> CaptureResult:
     for t in tpvs:
         tpv_by_sec.setdefault(t['_utc_second'], t)
 
-    result = CaptureResult(label=label)
+    result = CaptureResult(label=label, pos_source=pos_source)
     for pos in diag_positions:
         result.epochs_total += 1
         sec = pos['_utc_second']
@@ -305,15 +302,16 @@ def render_markdown(results: list[CaptureResult]) -> str:
         "",
         "## Filtered horizontal accuracy",
         "",
-        "| Capture | N | Mean (m) | Median (m) | Max (m) |",
-        "|---------|--:|---------:|-----------:|--------:|",
+        "| Capture | DIAG fix | N | Mean (m) | Median (m) | Max (m) |",
+        "|---------|----------|--:|---------:|-----------:|--------:|",
     ]
     for r in results:
+        fix = 'none' if r.pos_source is None else pos_source_label(r.pos_source)
         if not r.horizontal_m:
-            lines.append(f"| {r.label} | 0 | — | — | — |")
+            lines.append(f"| {r.label} | {fix} | 0 | — | — | — |")
             continue
         lines.append(
-            f"| {r.label} | {len(r.horizontal_m)} | "
+            f"| {r.label} | {fix} | {len(r.horizontal_m)} | "
             f"{r.mean_horizontal:.2f} | "
             f"{r.median_horizontal:.2f} | "
             f"{r.max_horizontal:.2f} |"
@@ -343,6 +341,8 @@ def render_markdown(results: list[CaptureResult]) -> str:
                 warn = ""
                 if min(a.epochs_kept, b.epochs_kept) < 30:
                     warn = "⚠ low sample size — not statistically meaningful"
+                if a.pos_source != b.pos_source:
+                    warn = (warn + "; " if warn else "⚠ ") + "different DIAG fixes scored"
                 lines.append(
                     f"| {a.label} → {b.label} | {delta:+.2f} | {warn} |"
                 )

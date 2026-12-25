@@ -1,12 +1,14 @@
 # diaggpsd
 
 Live GNSS from a Qualcomm modem's **DIAG** stream — served to gpsd clients and
-written to RINEX. diaggpsd subscribes to a Qualcomm modem's GNSS DIAG log
-records, decodes them, and makes the fixes and raw measurements available three
+written as NMEA or RINEX. diaggpsd subscribes to a Qualcomm modem's GNSS DIAG log
+records, decodes them, and makes the fixes and raw measurements available four
 ways:
 
 - **gpsd clients** — a gpsd-compatible JSON server on TCP 2947, so `gpspipe`,
   `cgps`, `xgps`, `gpsmon`, JOSM, and anything built on `libgps` just work.
+- **NMEA** — GGA, RMC and GSA (and GSV on request) to stdout, a file, a TCP port
+  or a pseudo-terminal, for modems with no NMEA output of their own.
 - **Raw JSON** — one packet per line on stdout or a plain TCP port, for logging
   and custom tooling without the gpsd protocol overhead.
 - **RINEX** — observation/navigation files for post-processing pipelines.
@@ -28,6 +30,8 @@ run it; `python -m diaggpsd` starts the daemon too. The modules:
 | `gnss_packets.py` | thin re-export shim over the `diaggrok` GNSS parsers |
 | `at.py` | AT-command interface for GNSS engine setup (Quectel-oriented) |
 | `gpsd_server.py` | the gpsd JSON protocol server (TCP 2947) |
+| `sky.py` | satellites in view, in gpsd's numbering, from the measurement reports |
+| `nmea.py` | NMEA sentences and their outputs |
 | `diag_setup.py` | DIAG log-mask setup helper |
 | `dlf_to_jsonl.py` | offline: decode a DIAG capture to JSONL |
 | `dump_pos_report.py` | offline: dump position reports from a live/captured stream |
@@ -57,8 +61,8 @@ pip install "diaggpsd[serial]"   # + the live AT-port path (pyserial)
 ```
 
 diaggrok and diagmunge come from PyPI with it. Each PyPI version is the same
-code as the GitHub tag of the same number (`diaggpsd==2026.11.28` is tag
-`v2026.11.28`). From a clone, `pip install .` works the same way.
+code as the GitHub tag of the same number (`diaggpsd==2026.12.23` is tag
+`v2026.12.23`). From a clone, `pip install .` works the same way.
 
 Requires Python 3.11+.
 
@@ -92,8 +96,8 @@ there.
 ### Network-attached modem
 
 A modem that relays its DIAG stream over the network is read without a serial
-port. In the two passive modes the device sets the log mask and `diaggpsd`
-never writes one.
+port. In the passive modes the device sets the log mask and `diaggpsd` never
+writes one.
 
 ```bash
 # The device pushes a DGE1-framed UDP stream (diagbarf):
@@ -102,16 +106,31 @@ diaggpsd --diag-port udp-listen:0.0.0.0:12399 --debug
 # The device runs diag_socket_log and connects to this host:
 diaggpsd --diag-port tcp --debug
 #   on the modem: diag_socket_log -a <host_ip> -p 2500
+
+# The device only listens, and diaggpsd connects to it. diagbarf sets the mask:
+diaggpsd --diag-port tcp-connect:192.168.1.1
+# A plain relay (diag_socket_log -l) sets no mask, so diaggpsd must:
+diaggpsd --diag-port tcp-connect:192.168.1.1:5511 --mask own
 ```
 
 ## Transport modes
 
+`--diag-port` is required. A serial port that another program has locked is
+refused and left as it was.
+
 | Mode | Invocation | Who sets the log mask |
 |------|------------|-----------------------|
-| USB / serial (default) | `--diag-port /dev/ttyUSB0` | diaggpsd |
+| USB / serial | `--diag-port /dev/ttyUSB0` | diaggpsd |
 | TCP `diag_socket_log` | `--diag-port tcp` or `tcp:0.0.0.0:2500` | diaggpsd |
+| TCP, connecting to a listener on the device | `--diag-port tcp-connect:HOST` (port 12399) or `tcp-connect:HOST:PORT` | the device; diaggpsd with `--mask own` |
 | UDP, DGE1 framing (diagbarf) | `--diag-port udp-listen` or `udp-listen:0.0.0.0:12399` | the device |
 | UDP, QMDL2 chunks (`diag_udp_fwd`) | `--diag-port udp` or `udp:0.0.0.0:2500` | the device |
+| Raw USB interface (libusb) | `--diag-port usb:VID:PID[:IFACE[:SERIAL]]` | diaggpsd |
+| diagbroker | `--diag-port broker` or `broker:127.0.0.1:2700` | the broker |
+
+`--mask own` or `--mask none` overrides the last column. diaggpsd arms only the
+log codes its enabled outputs need. While it owns the mask it also quiets the F3
+and event masks it finds armed, and puts them back on exit.
 
 When diaggpsd sets the log mask, it clears the mask again on exit with one
 LOG_CONFIG DISABLE, draining queued frames for up to 10 s while it waits for
@@ -129,6 +148,38 @@ status 1). If no ack comes, the log says so; power-cycle the modem
   clients.
 - **gpsd server** (TCP 2947) — the standard gpsd JSON protocol. Disable with
   `--no-gpsd`, move with `--gpsd-port PORT`.
+- **NMEA** — `--nmea-out TARGET` writes GGA, RMC and GSA. See below.
+- **RINEX** — `--rinex-out PATH` writes a RINEX 3.04 observation file live.
+
+The gpsd server and `--raw-port` listen on every interface by default, so anyone
+on the network can read the position. `--gpsd-host 127.0.0.1` and
+`--raw-host 127.0.0.1` limit them to this machine. A client that stops reading is
+disconnected; it never holds up the others.
+
+diaggpsd exits with status 0 when it is told to stop, 1 when the DIAG stream or an
+output fails, and 2 for a usage error.
+
+### NMEA
+
+```bash
+diaggpsd --diag-port /dev/ttyUSB0 --no-gpsd --nmea-out -                  # stdout
+diaggpsd --diag-port /dev/ttyUSB0 --no-gpsd --nmea-out pty:/tmp/gps0      # then: gpsd -n /tmp/gps0
+diaggpsd --diag-port /dev/ttyUSB0 --no-gpsd --nmea-out tcp:2948 --nmea-gsv
+```
+
+`TARGET` is `-`, `file:PATH`, `tcp:[HOST:]PORT` (this machine only unless HOST is
+given) or `pty:LINK`, and may be repeated. GGA, RMC and GSA need a single log
+code, which keeps the load low enough for a small host.
+
+`--nmea-gsv` adds the satellites in view, one GSV group per constellation and
+signal (NMEA 0183 v4.11 signal IDs, BeiDou under the `GB` talker). It needs the
+satellite log codes too, so it is off by default.
+
+- The altitude is the height above the WGS84 ellipsoid, with a geoid separation of
+  0.0, because no geoid model ships here.
+- C/N0 is the value in the DIAG log. On the modems compared it reads 4 to 5 dB
+  below the modem's own NMEA.
+- GGA's satellite count leaves out Galileo, whose count is not decoded.
 
 ## Offline decoding: input formats for `dlf_to_jsonl`
 
@@ -153,10 +204,20 @@ position; the gpsd server begins pushing TPV at that point.
 
 ## gpsd protocol subset
 
-`VERSION` (on connect), `WATCH` (subscribe/unsubscribe), `TPV` (from
-`PositionReport`), `SKY` (from GPS/GLONASS measurement reports), and minimal
-`DEVICES` / `POLL` stubs for client compatibility. `TPV.mode`: 1 = no fix,
-2 = 2D, 3 = 3D (Kalman).
+- `VERSION` on connect, `WATCH` to subscribe or unsubscribe, `DEVICES` and `DEVICE`.
+- `TPV`, once per epoch. `mode`: 1 = no fix, 2 = 2D, 3 = 3D (Kalman or combined). A
+  modem can log several solutions per epoch; the combined one is used when present.
+- `SKY` with GPS, SBAS, GLONASS, Galileo and BeiDou satellites in gpsd's numbering
+  (`gnssid`, `svid`, `PRN`). Galileo E5a and BeiDou B2a appear as extra entries with
+  their own `sigid`.
+- `POLL` returns the latest `TPV` and `SKY`, or nothing once they are over 5 s old.
+
+## Comparing with a reference receiver
+
+`diaggpsd-gnss-compare` checks a decoded capture against a gpsd recording of a
+reference receiver. `--antenna separate` is for receivers that do not share an
+antenna: it reports the mean offset and the scatter instead of a position limit.
+`--nmea FILE` compares the decoded fix with the modem's own NMEA.
 
 ## License
 

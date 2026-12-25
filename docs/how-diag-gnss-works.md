@@ -514,11 +514,11 @@ For the RM500Q-AE (SDX55), the mapping differs:
 # Install dependency
 pip install pyserial
 
-# EG25-G (default ports)
-python diaggpsd.py --debug
+# EG25-G
+python diaggpsd.py --diag-port /dev/ttyUSB0 --debug
 
-# RM500Q-AE (non-default ports)
-python diaggpsd.py --diag-port /dev/ttyUSB5 --at-port /dev/ttyUSB7 --debug
+# RM500Q-AE
+python diaggpsd.py --diag-port /dev/ttyUSB5 --debug
 
 # In another terminal, verify with gpsd clients
 gpspipe -w 127.0.0.1
@@ -589,7 +589,7 @@ Displays a continuously updating position, speed, and satellite view in the term
 **Raw JSON logging:**
 
 ```bash
-python diaggpsd.py --no-gpsd --raw-port 5000 --debug | tee gnss_capture.jsonl
+python diaggpsd.py --diag-port /dev/ttyUSB0 --no-gpsd --raw-port 5000 --debug | tee gnss_capture.jsonl
 ```
 
 Saves every parsed packet as a JSON line for offline analysis.

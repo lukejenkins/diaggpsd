@@ -131,7 +131,7 @@ reports directly.  Post-processors that need UTC should subtract
 
 ## Roadmap
 
-- **Phase 2 (live mode):** `diaggpsd.py --rinex-out PATH` writes
+- **Phase 2 (live mode):** `diaggpsd.py --diag-port PORT --rinex-out PATH` writes
   observations live with hourly file rotation.  Same writer, different
   driver.
 - **Phase 3 (.nav support):** decode 0x147C / 0x147D GNSS Nav DB and

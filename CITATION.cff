@@ -1,0 +1,12 @@
+cff-version: 1.2.0
+message: "If you use this software, please cite it using the metadata from this file."
+type: software
+title: diaggpsd
+abstract: "Live GNSS from a cellular modem's DIAG stream, served to gpsd clients and written to RINEX"
+authors:
+  - family-names: Jenkins
+    given-names: Wm. Luke
+    orcid: https://orcid.org/0009-0005-4339-9255
+repository-code: https://github.com/lukejenkins/diaggpsd
+url: https://github.com/lukejenkins/diaggpsd
+license: Apache-2.0

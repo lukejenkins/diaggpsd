@@ -1,9 +1,11 @@
-"""Basic NMEA 0183 sentences (GGA, RMC, GSA) from a 0x1476 PositionReport.
+"""NMEA 0183 sentences: GGA, RMC and GSA from a 0x1476 PositionReport,
+and opt-in GSV (satellites in view) from the satellite reports.
 
 diaggpsd goal tier 1: live DIAG → basic NMEA location, for modems with no NMEA
-service of their own, on low-CPU hosts. Everything here comes from ONE 0x1476 record, so this tier needs a
+service of their own, on low-CPU hosts. GGA, RMC and GSA come from ONE 0x1476 record, so this tier needs a
 single log code (``required_codes`` stays ``{0x1476}``). The functions are pure,
-and the hot path does no allocation beyond the output strings.
+and the hot path does no allocation beyond the output strings. GSV (``GsvWriter``)
+is tier 2: it needs more log codes, so it is written only on request.
 
 Policy decisions (also in the README):
 
@@ -120,7 +122,7 @@ def from_position(pos, talker: str = "GN") -> list[str]:
         speed = math.hypot(pos.vel_e, pos.vel_n)
         sog = f"{speed * MS_TO_KNOTS:.2f}" if math.isfinite(speed) else ""
         trk = math.degrees(pos.heading_rad) % 360.0 if math.isfinite(pos.heading_rad) else None
-        cog = f"{trk:.1f}" if trk is not None else ""
+        cog = f"{round(trk, 1) % 360.0:.1f}" if trk is not None else ""
         gga_q, rmc_s, rmc_m, gsa_t = "1", "A", "A", "3" if mode3d else "2"
     else:
         la = ns = lo = ew = alt = sep = sog = cog = ""
@@ -180,6 +182,72 @@ class EpochGate:
 
 
 # ---------------------------------------------------------------------------
+# GSV, satellites in view (opt-in: --nmea-gsv)
+# ---------------------------------------------------------------------------
+
+# (gnssid, sigid) of a sky.py entry -> talker, satellite number - svid, NMEA
+# signal ID (NMEA 0183 v4.11). SBAS goes under GP as 33-64, GLONASS is 65-96.
+# BeiDou uses GB, the talker v4.11 assigns; BD is the older, unofficial one.
+# The order here is the output order: every first-band group, then the second.
+_GSV_SIGNALS = {
+    (0, 0): ("GP", 0, "1"),        # GPS L1 C/A
+    (1, 0): ("GP", -87, "1"),      # SBAS L1
+    (6, 0): ("GL", 64, "1"),       # GLONASS L1OF
+    (2, 0): ("GA", 0, "7"),        # Galileo E1
+    (3, 0): ("GB", 0, "1"),        # BeiDou B1I
+    (2, 4): ("GA", 0, "1"),        # Galileo E5a
+    (3, 7): ("GB", 0, "5"),        # BeiDou B2a
+}
+_GSV_MAX_SATS = 36                 # the sentence count is one digit: 9 x 4
+
+
+def _gsv_satellite(number: int, sat: dict) -> str:
+    """``,NN,EE,AAA,CC``. A field is empty when its value is unknown: C/N0 for a
+    satellite that is not tracked, both angles below the horizon (the elevation
+    field has no sign)."""
+    el = az = cn0 = ""
+    if "az" in sat and 0 <= (deg := round(sat["el"])) <= 90:
+        el, az = f"{deg:02d}", f"{round(sat['az']) % 360:03d}"
+    if sat["ss"] > 0:
+        cn0 = f"{min(round(sat['ss']), 99):02d}"
+    return f",{number:02d},{el},{az},{cn0}"
+
+
+class GsvWriter:
+    """GSV sentences from ``sky.py`` satellite entries.
+
+    One group per talker and signal. A signal prints nothing until it has had a
+    satellite. From then on it always prints: with no satellite left, one
+    sentence with a count of 00, so a reader that keeps a list per talker
+    clears it.
+    """
+
+    def __init__(self):
+        self._seen: set[tuple[str, str]] = set()
+
+    def sentences(self, sats: list[dict]) -> list[str]:
+        groups: dict[tuple[str, str], list[tuple[int, dict]]] = {}
+        for sat in sats:
+            signal = _GSV_SIGNALS.get((sat["gnssid"], sat.get("sigid", 0)))
+            if signal is not None:
+                talker, base, signal_id = signal
+                groups.setdefault((talker, signal_id), []).append((sat["svid"] + base, sat))
+        self._seen.update(groups)
+        out = []
+        for key in dict.fromkeys((t, s) for t, _, s in _GSV_SIGNALS.values()):
+            if key not in self._seen:
+                continue
+            talker, signal_id = key
+            group = sorted(groups.get(key, ()), key=lambda e: e[0])[:_GSV_MAX_SATS]
+            total = max(1, (len(group) + 3) // 4)
+            for i in range(total):
+                body = "".join(_gsv_satellite(*e) for e in group[4 * i:4 * i + 4])
+                out.append(sentence(
+                    f"{talker}GSV,{total},{i + 1},{len(group):02d}{body},{signal_id}"))
+        return out
+
+
+# ---------------------------------------------------------------------------
 # Output sinks: never block the DIAG loop (a stalled reader loses sentences)
 # ---------------------------------------------------------------------------
 
@@ -187,6 +255,23 @@ import errno  # noqa: E402
 import os  # noqa: E402
 import socket  # noqa: E402
 import threading  # noqa: E402
+
+
+def _send_whole(send, tail: bytes, data: bytes) -> bytes:
+    """Offer ``data`` to a non-blocking ``send``; return what it must finish first
+    next time. New data is dropped while an earlier piece is unsent, and a piece
+    that went out half is kept, so a reader that pauses loses whole sentences
+    and never sees a torn one."""
+    for piece in (tail, data):
+        if not piece:
+            continue
+        try:
+            n = send(piece)
+        except BlockingIOError:
+            n = 0
+        if n < len(piece):
+            return piece[n:] if n or piece is tail else b""
+    return b""
 
 
 class StreamSink:
@@ -217,7 +302,7 @@ class TcpSink:
         self.srv.bind((host, port))
         self.srv.listen(8)
         self.port = self.srv.getsockname()[1]
-        self.clients: list[socket.socket] = []
+        self.clients: dict[socket.socket, bytes] = {}     # -> unsent rest of a sentence
         self.lock = threading.Lock()
         self._stop = False
         threading.Thread(target=self._accept, daemon=True).start()
@@ -230,21 +315,19 @@ class TcpSink:
                 return
             c.setblocking(False)
             with self.lock:
-                self.clients.append(c)
+                self.clients[c] = b""
 
     def write(self, text: str) -> None:
         data = text.encode("ascii")
         with self.lock:
             dead = []
-            for c in self.clients:
+            for c, tail in self.clients.items():
                 try:
-                    c.send(data)
-                except BlockingIOError:
-                    pass
+                    self.clients[c] = _send_whole(c.send, tail, data)
                 except OSError:
                     dead.append(c)
             for c in dead:
-                self.clients.remove(c)
+                del self.clients[c]
                 c.close()
 
     def close(self) -> None:
@@ -259,10 +342,14 @@ class TcpSink:
 class PtySink:
     """``pty:LINK`` — a pseudo-terminal, with LINK symlinked to its slave so
     gpsd can open it as an NMEA device (``gpsd -n LINK``). Writes go to the
-    master. With no reader, the pty buffer fills and later sentences are dropped."""
+    master. With no reader, the pty buffer fills and later sentences are dropped.
+    An existing symlink at LINK is replaced; anything else there is an error."""
 
     def __init__(self, link: str):
         import tty
+        if os.path.lexists(link) and not os.path.islink(link):
+            raise FileExistsError(errno.EEXIST, "exists and is not a symlink", link)
+        self._tail = b""
         self.master, slave = os.openpty()
         tty.setraw(slave)
         self.slave_name = os.ttyname(slave)
@@ -276,11 +363,8 @@ class PtySink:
         os.symlink(self.slave_name, link)
 
     def write(self, text: str) -> None:
-        try:
-            os.write(self.master, text.encode("ascii"))
-        except OSError as exc:
-            if exc.errno not in (errno.EAGAIN, errno.EWOULDBLOCK):
-                raise
+        self._tail = _send_whole(lambda b: os.write(self.master, b),
+                                 self._tail, text.encode("ascii"))
 
     def close(self) -> None:
         try:
@@ -296,6 +380,8 @@ def open_sink(spec: str):
     """``-`` | ``file:PATH`` | ``tcp:[HOST:]PORT`` | ``pty:LINK``."""
     import sys
     if spec == "-":
+        if sys.stdout is None:
+            raise OSError("stdout is closed")
         return StreamSink(sys.stdout)
     if spec.startswith("file:"):
         return StreamSink(open(spec[5:], "a", encoding="ascii"), close=True)

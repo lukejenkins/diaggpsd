@@ -11,6 +11,17 @@ Matches by GPS time (week + milliseconds) and compares:
 - Position (lat/lon/alt) via TPV
 - Per-SV azimuth, elevation, C/N0 via SKY
 - Per-signal CNR via RTCM3 MSM7 (multi-frequency)
+
+The DIAG position that is scored is the combined fix (pos_source 8), which is
+also the one diaggpsd emits, or the Kalman fix (2) when there is none.
+
+``--antenna separate`` is for a reference receiver on its own antenna. The mean
+position offset then contains the distance between the antennas, and C/N0
+differs with the antenna patterns, so neither gets a pass/fail. Satellite
+directions do not change over a few metres and keep their limits.
+
+``--nmea FILE`` adds a check against the modem's own GGA. Both sides come from
+one receiver and one antenna, so this tests the DIAG decode alone.
 """
 
 import argparse
@@ -18,11 +29,12 @@ import json
 import math
 import os
 import sys
-from collections import defaultdict
+from bisect import bisect_left
+from collections import Counter, defaultdict
 from datetime import datetime, timezone, timedelta
 
 
-def _open_text(path):
+def _open_text(path, errors=None):
     """Open a text file, transparently handling .xz / .bz2 compression.
 
     Used so consumers can read sidecars produced by the new
@@ -31,11 +43,11 @@ def _open_text(path):
     """
     if path.endswith('.xz'):
         import lzma
-        return lzma.open(path, 'rt')
+        return lzma.open(path, 'rt', errors=errors)
     if path.endswith('.bz2'):
         import bz2
-        return bz2.open(path, 'rt')
-    return open(path)
+        return bz2.open(path, 'rt', errors=errors)
+    return open(path, errors=errors)
 
 GPS_EPOCH = datetime(1980, 1, 6, tzinfo=timezone.utc)
 LEAP_SECONDS = 18  # as of 2026
@@ -80,11 +92,131 @@ def gps_rollover_offset(diag_utc, ref_utc):
 # a zero placeholder plus glo_year/glo_day/glo_milliseconds instead.
 _GAL_GPS_WEEK_OFFSET = 1024
 _BDS_GPS_WEEK_OFFSET = 1356
+_BDT_LAG_MS = 14_000
 
 # Azimuth is mathematically ill-conditioned near zenith: d(az)/d(pos) → ∞ as
 # el → 90°. SVs with el > this threshold are excluded from azimuth stats so a
 # single near-zenith SV doesn't dominate P95.
+# The DIAG side adds errors of its own: the modems checked so far give az/el in
+# steps of 360/256 = 1.40625 deg and recompute each satellite only about every
+# two minutes. At 70 deg elevation that alone can be a few degrees of azimuth.
 _AZ_EL_MAX = 75.0
+
+# 0x1476 pos_source values. 0, 3 and 4 are not satellite fixes; a 4 can also
+# repeat one stale time of week for the whole capture.
+POS_SOURCE_NAMES = {0: 'none', 1: 'WLS', 2: 'Kalman', 3: 'injected',
+                    4: 'database', 8: 'combined'}
+_FIX_SOURCES = (8, 2, 1)
+SCORED_SOURCES = (8, 2)      # in order of preference
+
+
+def pos_source_label(source):
+    return f"pos_source {source} ({POS_SOURCE_NAMES.get(source, 'unknown')})"
+
+
+def _has_position(pos):
+    """True unless the record is the cold-start seed or has no position."""
+    if pos.get('is_cold_start_seed'):
+        return False
+    lat, lon = pos.get('lat_deg'), pos.get('lon_deg')
+    if lat is None or lon is None or not (math.isfinite(lat) and math.isfinite(lon)):
+        return False
+    return (lat, lon) != (0.0, 0.0)
+
+
+def positions_by_source(records):
+    """``{pos_source: [record, ...]}`` for the satellite fixes in ``records``,
+    each epoch once (a modem can send the combined fix twice a second)."""
+    out, seen = {}, set()
+    for r in records:
+        source = r.get('pos_source')
+        key = (source, r.get('gps_week'), r.get('gps_tow_ms'))
+        if source not in _FIX_SOURCES or None in key or key in seen or not _has_position(r):
+            continue
+        seen.add(key)
+        out.setdefault(source, []).append(r)
+    return out
+
+
+def scored_source(by_source):
+    """The pos_source to score: combined, else Kalman, else ``None``."""
+    return next((s for s in SCORED_SOURCES if by_source.get(s)), None)
+
+
+# --- satellite numbering ----------------------------------------------------
+# DIAG gives each constellation its own sv_id range on every modem. The order
+# of the OEM DRE blocks (seq_num) differs between vendors, so it is never used.
+_DIAG_SV_RANGES = (('GPS', 1, 32, 0), ('SBAS', 33, 64, 0), ('GLONASS', 65, 96, 64),
+                   ('BeiDou', 201, 263, 200), ('Galileo', 301, 336, 300))
+_GNSSID = {'GPS': 0, 'Galileo': 2, 'BeiDou': 3, 'GLONASS': 6}
+_UNUSED_SLOT = 'unused slots'
+
+
+def diag_sv(sv_id):
+    """``(constellation, number within it)`` for a DIAG sv_id, or ``(None, sv_id)``."""
+    for name, lo, hi, offset in _DIAG_SV_RANGES:
+        if lo <= sv_id <= hi:
+            return name, sv_id - offset
+    return None, sv_id
+
+
+def oemdre_constellation(report):
+    """Constellation of one 0x14DE report, from its satellites when it has any.
+
+    A block the firmware does not use is all zero. Its week of 0 reads as
+    GLONASS (which has no week number), but a real GLONASS block has a date.
+    """
+    for sv in report.get('svs') or ():
+        name, _ = diag_sv(sv.get('sv_id', 0))
+        if name:
+            return name
+    name = report.get('constellation', '?')
+    if name == 'GLONASS' and not (report.get('gps_week') or report.get('glo_day')):
+        return _UNUSED_SLOT
+    return name
+
+
+# gpsd PRN ranges, for SKY entries without gnssid/svid.
+_SKY_PRN_RANGES = ((1, 32, 0, 0), (65, 96, 6, 64), (201, 263, 3, 200),
+                   (301, 336, 2, 300), (401, 463, 3, 400))
+
+
+def sky_sv(sat):
+    """``(gnssid, svid)`` of one gpsd SKY satellite."""
+    gnssid, svid, prn = sat.get('gnssid'), sat.get('svid'), sat.get('PRN', 0)
+    if gnssid is None or svid is None:
+        for lo, hi, g, offset in _SKY_PRN_RANGES:
+            if lo <= prn <= hi and gnssid in (None, g):
+                return g, prn - offset
+        return (0 if gnssid is None else gnssid), prn
+    return gnssid, svid
+
+
+# gpsd sigid of the L1-equivalent signal, best first. No sigid means the first
+# signal. For Galileo gpsd documents 0/1 as E1, but its log of an LG290P has E1
+# as 4 (C/N0 agrees with the receiver's own RTCM MSM7 E1).
+_L1_SIGIDS = {0: (None, 0, 1), 2: (None, 0, 1, 4), 3: (None, 0, 1), 6: (None, 0, 1)}
+
+
+def sky_l1_sats(sky, gnssid):
+    """``{svid: (entry, is_l1)}`` for one constellation of a SKY report.
+
+    A multi-band receiver gets one entry per satellite and band. DIAG C/N0 is
+    L1-only, so take the L1 entry. A satellite seen only on another band
+    still has a direction to compare, but no C/N0. The same goes for a satellite
+    either receiver lists with C/N0 0, before it tracks the signal.
+    """
+    order = _L1_SIGIDS.get(gnssid, (None, 0, 1))
+    best = {}
+    for sat in sky.get('satellites') or ():
+        g, svid = sky_sv(sat)
+        if g != gnssid or 'az' not in sat or 'el' not in sat:
+            continue
+        sigid = sat.get('sigid')
+        rank = order.index(sigid) if sigid in order else len(order)
+        if svid not in best or rank < best[svid][0]:
+            best[svid] = (rank, sat)
+    return {svid: (sat, rank < len(order)) for svid, (rank, sat) in best.items()}
 
 
 def _resolve_oemdre_utc(report, gps_week_ctx=None):
@@ -142,8 +274,9 @@ def _resolve_oemdre_utc(report, gps_week_ctx=None):
         return gps_to_utc(week + _GAL_GPS_WEEK_OFFSET, ms)
 
     if const == 'BeiDou' and 0 < week < 1500:
-        # BDT week → GPS week
-        return gps_to_utc(week + _BDS_GPS_WEEK_OFFSET, ms)
+        # BDT week → GPS week. The milliseconds are BeiDou time too, 14 s
+        # behind GPS time (the GPS block of the same epoch reads 14000 more).
+        return gps_to_utc(week + _BDS_GPS_WEEK_OFFSET, ms + _BDT_LAG_MS)
 
     if week == 0:
         return None  # no reference and not a recognized non-GPS case
@@ -186,6 +319,10 @@ def _detect_cno_scale(measurements) -> float:
 def load_diag(path):
     """Load diaggpsd JSONL output.
 
+    Returns ``(positions, measurements, oemdre)``, with every PositionReport in
+    ``positions`` whatever its pos_source. Each OEM DRE report's
+    ``constellation`` is set from its satellites (see oemdre_constellation).
+
     Also detects the C/N0 scale in the file (older 0.1-dB-Hz vs current
     dB-Hz) and normalizes every ``cno_db`` field to dB-Hz in-place so the
     rest of the tool can ignore the distinction.
@@ -202,8 +339,7 @@ def load_diag(path):
                 obj = json.loads(line)
             except json.JSONDecodeError:
                 continue
-            if obj.get('type') in ('PositionReport', 'Diag0x1476') and obj.get('pos_source') == 2:
-                # pos_source 2 = Kalman filter (ME measurement engine)
+            if obj.get('type') in ('PositionReport', 'Diag0x1476'):
                 # Parser renamed to Diag0x1476; accept both for
                 # JSON files written before/after the rename.
                 positions.append(obj)
@@ -214,6 +350,7 @@ def load_diag(path):
             elif obj.get('type') in ('OemdreMeasurementReport', 'Diag0x14DE'):
                 # Parser renamed to Diag0x14DE; accept both for
                 # JSON files written before/after the rename.
+                obj['constellation'] = oemdre_constellation(obj)
                 oemdre.append(obj)
 
     # Detect C/N0 scale from measurements and normalize in-place
@@ -347,9 +484,15 @@ def load_pyrtcm_msm7(path: str):
 
 
 def load_gpsd(path):
-    """Load gpsd JSONL output (TPV + SKY + RTCM3 MSM7)."""
+    """Load gpsd JSONL output (TPV + SKY + RTCM3 MSM7).
+
+    gpsd often writes SKY without ``time``. Such a report belongs to the epoch
+    of the TPV before it in the stream, so it gets that TPV's time. (Pairing the
+    n-th SKY with the n-th TPV drifts by minutes: their rates differ.)
+    """
     fixes = []
     skys = []
+    epoch = None
     msm7 = []  # RTCM3 MSM7 per-signal observations
     with _open_text(path) as f:
         for line in f:
@@ -361,9 +504,13 @@ def load_gpsd(path):
             except json.JSONDecodeError:
                 continue
             cls = obj.get('class')
-            if cls == 'TPV' and obj.get('mode', 0) >= 2 and 'time' in obj:
-                fixes.append(obj)
+            if cls == 'TPV' and 'time' in obj:
+                epoch = obj['time']
+                if obj.get('mode', 0) >= 2 and 'lat' in obj and 'lon' in obj:
+                    fixes.append(obj)
             elif cls == 'SKY':
+                if epoch is not None:
+                    obj.setdefault('time', epoch)
                 skys.append(obj)
             elif cls == 'RTCM3' and obj.get('subtype') == 'MSM7':
                 msm7.append(obj)
@@ -421,15 +568,210 @@ def haversine_m(lat1, lon1, lat2, lon2):
     a = math.sin(dlat/2)**2 + math.cos(rlat1)*math.cos(rlat2)*math.sin(dlon/2)**2
     return R * 2 * math.atan2(math.sqrt(a), math.sqrt(1-a))
 
-def _find_closest(items, target_time, time_fn, max_dt=2.0):
-    """Find item closest to target_time. Returns (item, delta_seconds) or (None, inf)."""
-    best, best_dt = None, float('inf')
-    for item in items:
-        dt = abs((time_fn(item) - target_time).total_seconds())
-        if dt < best_dt:
-            best_dt = dt
-            best = item
-    return (best, best_dt) if best_dt < max_dt else (None, best_dt)
+def enu_offset_m(lat0, lon0, lat, lon):
+    """East and north metres from point 0 to a point near it, on WGS84."""
+    a, e2 = 6378137.0, 6.69437999014e-3
+    s = math.sin(math.radians(lat0))
+    w = math.sqrt(1 - e2 * s * s)
+    dlon = (lon - lon0 + 180.0) % 360.0 - 180.0
+    north = math.radians(lat - lat0) * a * (1 - e2) / w ** 3
+    east = math.radians(dlon) * a / w * math.cos(math.radians(lat0))
+    return east, north
+
+
+def gpsd_utc(obj):
+    return datetime.fromisoformat(obj['time'].replace('Z', '+00:00'))
+
+
+class TimeIndex:
+    """Items by time, for nearest-in-time lookups."""
+
+    def __init__(self, pairs):
+        pairs = sorted(pairs, key=lambda p: p[0])
+        self.times = [t for t, _ in pairs]
+        self.items = [x for _, x in pairs]
+
+    def nearest(self, t, max_dt=2.0):
+        """``(item, |dt| seconds)``, or ``(None, inf)`` when none is within
+        ``max_dt``. Among items of one time the first one loaded wins."""
+        i = bisect_left(self.times, t)
+        best, best_dt = None, float('inf')
+        for j in (i - 1, i):
+            if 0 <= j < len(self.times):
+                dt = abs((self.times[j] - t).total_seconds())
+                if dt < best_dt:
+                    best, best_dt = bisect_left(self.times, self.times[j]), dt
+        return (self.items[best], best_dt) if best_dt < max_dt else (None, float('inf'))
+
+
+def sky_epochs(skys):
+    """TimeIndex of the fullest SKY per epoch. gpsd sends one after each group
+    of satellites, so the first ones of an epoch lack whole constellations."""
+    best = {}
+    for sky in skys:
+        sats = sky.get('satellites')
+        if sats and 'time' in sky:
+            t = gpsd_utc(sky)
+            if t not in best or len(sats) >= len(best[t]['satellites']):
+                best[t] = sky
+    return TimeIndex(best.items())
+
+
+# --- position offsets -------------------------------------------------------
+
+def _mean(values):
+    return sum(values) / len(values)
+
+
+def _rms_about_mean(values):
+    m = _mean(values)
+    return (sum((v - m) ** 2 for v in values) / len(values)) ** 0.5
+
+
+class Offsets:
+    """DIAG minus reference position over the matched epochs."""
+
+    def __init__(self):
+        self.dist, self.east, self.north, self.up = [], [], [], []
+
+    def add(self, pos, lat, lon, hae):
+        self.dist.append(haversine_m(pos['lat_deg'], pos['lon_deg'], lat, lon))
+        e, n = enu_offset_m(lat, lon, pos['lat_deg'], pos['lon_deg'])
+        self.east.append(e)
+        self.north.append(n)
+        if hae is not None:
+            self.up.append(pos['alt_m'] - hae)
+
+    def mean_text(self):
+        up = f"{_mean(self.up):+.2f}" if self.up else "n/a"
+        return f"E {_mean(self.east):+.2f} N {_mean(self.north):+.2f} U {up} m"
+
+    def scatter_text(self):
+        h = math.hypot(_rms_about_mean(self.east), _rms_about_mean(self.north))
+        up = f"{_rms_about_mean(self.up):.2f}m" if self.up else "n/a"
+        return f"horizontal {h:.2f}m, up {up} (rms)"
+
+
+def reference_offsets(rows, fixes, corr):
+    """Offsets of DIAG positions against the nearest-in-time gpsd fixes."""
+    out = Offsets()
+    for pos in rows:
+        fix, _ = fixes.nearest(corr(gps_to_utc(pos['gps_week'], pos['gps_tow_ms'])))
+        if fix is not None:
+            out.add(pos, fix['lat'], fix['lon'], fix.get('altHAE', fix.get('alt')))
+    return out
+
+
+# --- C/N0 by elevation ------------------------------------------------------
+
+def print_cno_by_elevation(pairs, indent="  "):
+    """Mean DIAG - reference C/N0 per 15 deg of elevation. The shape shows the
+    two antenna patterns, not the decode."""
+    bins = defaultdict(list)
+    for el, d in pairs:
+        bins[min(int(el // 15), 5)].append(d)
+    print(f"\n{indent}C/N0 difference by elevation (information only: separate antennas)")
+    print(f"{indent}{'El (°)':>7} | {'N':>5} | {'Mean dB':>7} | {'Std':>5}")
+    for b in sorted(bins):
+        print(f"{indent}{f'{b * 15}-{b * 15 + 15}':>7} | {len(bins[b]):5d} | "
+              f"{_mean(bins[b]):+7.1f} | {_rms_about_mean(bins[b]):5.1f}")
+
+
+# --- the modem's own NMEA ---------------------------------------------------
+
+_DAY = 86400.0
+
+
+def _nmea_deg(value, hemisphere):
+    """``ddmm.mmmm`` / ``dddmm.mmmm`` plus hemisphere to signed degrees."""
+    dot = value.index('.')
+    deg = int(value[:dot - 2]) + float(value[dot - 2:]) / 60.0
+    return -deg if hemisphere in 'SW' else deg
+
+
+def load_nmea_gga(path):
+    """GGA fixes from an NMEA log, one per epoch.
+
+    Lines may have a prefix before the ``$`` (a capture timestamp). GGA has a
+    time of day but no date, so ``t`` is seconds since midnight UTC of the first
+    fix and keeps counting past the next midnight. A modem can repeat the epoch
+    per talker; GN (all constellations) is preferred, then GP.
+
+    Returns ``([(t, lat, lon, height above the ellipsoid or None), ...], counts)``
+    with ``no_fix`` and ``bad_checksum`` in ``counts``.
+    """
+    epochs, counts = {}, Counter()
+    prev, day = None, 0
+    with _open_text(path, errors='replace') as f:
+        for line in f:
+            start = line.find('$')
+            if start < 0 or line[start + 3:start + 6] != 'GGA':
+                continue
+            body, star, check = line[start + 1:].strip().partition('*')
+            if star:
+                ck = 0
+                for ch in body.encode('utf-8', 'replace'):
+                    ck ^= ch
+                if check[:2].upper() != f"{ck:02X}":
+                    counts['bad_checksum'] += 1
+                    continue
+            p = body.split(',')
+            try:
+                if p[6] in ('', '0'):
+                    counts['no_fix'] += 1
+                    continue
+                tod = int(p[1][:2]) * 3600 + int(p[1][2:4]) * 60 + float(p[1][4:])
+                lat, lon = _nmea_deg(p[2], p[3]), _nmea_deg(p[4], p[5])
+                hae = float(p[9]) + float(p[11]) if p[9] and p[11] else None
+            except (IndexError, ValueError):
+                counts['unreadable'] += 1
+                continue
+            if prev is not None and abs(tod - prev) > _DAY / 2:
+                day += 1 if tod < prev else -1
+            prev = tod
+            rank = {'GN': 0, 'GP': 1}.get(p[0][:2], 2)
+            t = day * _DAY + tod
+            if t not in epochs or rank < epochs[t][0]:
+                epochs[t] = (rank, lat, lon, hae)
+    return [(t, *v[1:]) for t, v in sorted(epochs.items())], counts
+
+
+def print_same_receiver_check(by_source, scored, path, max_dt=0.5):
+    """DIAG fixes against the modem's own GGA (see the module docstring)."""
+    print("=== Same-Receiver Check (DIAG fix vs the modem's own NMEA GGA) ===")
+    rows, counts = load_nmea_gga(path)
+    print(f"  NMEA: {len(rows)} GGA fixes, {counts['no_fix']} without a fix, "
+          f"{counts['bad_checksum']} with a bad checksum")
+    if not rows or not by_source:
+        print("  Nothing to compare\n")
+        return
+    times = [r[0] for r in rows]
+    for source in sorted(by_source, key=_FIX_SOURCES.index):
+        dist, up, gaps, shift = [], [], [], None
+        for pos in by_source[source]:
+            utc = gps_to_utc(pos['gps_week'], pos['gps_tow_ms'])
+            t = (utc - GPS_EPOCH).total_seconds()
+            if shift is None:       # whole days between the two time scales
+                shift = round((t - times[0]) / _DAY) * _DAY
+            t -= shift
+            i = bisect_left(times, t)
+            i = min((j for j in (i - 1, i) if 0 <= j < len(times)),
+                    key=lambda j: abs(times[j] - t))
+            if abs(times[i] - t) > max_dt:
+                continue
+            _, lat, lon, hae = rows[i]
+            gaps.append(abs(times[i] - t))
+            dist.append(haversine_m(pos['lat_deg'], pos['lon_deg'], lat, lon))
+            if hae is not None:
+                up.append(pos['alt_m'] - hae)
+        line = f"  {pos_source_label(source)}: n={len(dist)}"
+        if dist:
+            line += (f", horizontal mean {_mean(dist):.2f}m max {max(dist):.2f}m, vertical "
+                     + (f"mean {_mean(up):+.2f}m max {max(map(abs, up)):.2f}m" if up
+                        else "n/a (no geoid separation)")
+                     + f", time gap {_mean(gaps):.3f}s")
+        print(line + ("  <- scored" if source == scored else ""))
+    print()
 
 
 def oemdre_no_comparison_reason(n_reports, reports_with_svs, matched):
@@ -472,16 +814,32 @@ def _parse_args(argv=None):
     )
     ap.add_argument("diag", help="diaggpsd DIAG output: parsed JSONL")
     ap.add_argument("gpsd", help="gpsd ground truth: JSON log (TPV / SKY / RTCM3)")
-    return ap.parse_args(argv)
+    ap.add_argument("--antenna", choices=("shared", "separate"), default="shared",
+                    help="shared: both receivers on one antenna (default). separate: "
+                         "report the mean position offset and the scatter about it, and "
+                         "C/N0 as information only")
+    ap.add_argument("--nmea", metavar="FILE",
+                    help="the modem's own NMEA log from the same capture: also compare "
+                         "the DIAG fix with its GGA")
+    args = ap.parse_args(argv)
+    if args.nmea and not os.path.isfile(args.nmea):
+        ap.error(f"--nmea: no such file: {args.nmea}")
+    return args
 
 
 def main(argv=None):
     args = _parse_args(argv)
     diag_path = args.diag
     gpsd_path = args.gpsd
+    separate = args.antenna == "separate"
 
-    positions, measurements, oemdre = load_diag(diag_path)
+    all_positions, measurements, oemdre = load_diag(diag_path)
+    by_source = positions_by_source(all_positions)
+    scored = scored_source(by_source)
+    positions = by_source.get(scored, [])
     fixes, skys, msm7 = load_gpsd(gpsd_path)
+    fix_index = TimeIndex((gpsd_utc(f), f) for f in fixes)
+    sky_index = sky_epochs(skys)
 
     # Prefer the pyrtcm sidecar for MSM7 ground truth: gpsd 3.27.6~dev's
     # MSM7 cnr decode is broken. pyrtcm DF408 agrees with rtklib
@@ -501,7 +859,7 @@ def main(argv=None):
         msm7_by_const[name].append(m)
 
     print(f"=== Data Loaded ===")
-    print(f"DIAG: {len(positions)} position reports, {len(measurements)} GPS measurement reports")
+    print(f"DIAG: {len(positions)} position reports{f' of {pos_source_label(scored)}' if scored else ''}, {len(measurements)} GPS measurement reports")
     if oemdre:
         parts = [f"{c}: {len(v)}" for c, v in sorted(oemdre_by_const.items())]
         print(f"DIAG OEM DRE: {len(oemdre)} reports ({', '.join(parts)})")
@@ -510,8 +868,6 @@ def main(argv=None):
         parts = [f"{c}: {len(v)}" for c, v in sorted(msm7_by_const.items())]
         print(f"gpsd MSM7: {len(msm7)} reports ({', '.join(parts)})")
     print()
-
-    gpsd_time = lambda x: datetime.fromisoformat(x['time'].replace('Z', '+00:00'))
 
     # GPS week-rollover correction. Rollover-affected modems (e.g.
     # MDM9600/SWI9200X) timestamp DIAG GNSS records in a stale 1024-week era,
@@ -524,14 +880,14 @@ def main(argv=None):
     _ref_anchor = None
     if fixes:
         try:
-            _ref_anchor = gpsd_time(fixes[len(fixes) // 2])
+            _ref_anchor = gpsd_utc(fixes[len(fixes) // 2])
         except (KeyError, ValueError):
             _ref_anchor = None
     if _ref_anchor is None:
         for _s in skys:
             if 'time' in _s:
                 try:
-                    _ref_anchor = gpsd_time(_s)
+                    _ref_anchor = gpsd_utc(_s)
                     break
                 except (KeyError, ValueError):
                     continue
@@ -570,53 +926,76 @@ def main(argv=None):
         )
         print()
 
+    def cno_verdict(ok):
+        return 'info' if separate else 'YES' if ok else 'NO'
+
+    def cno_gate_line(p95):
+        if separate:
+            return "    No limit applies (information only: separate antennas)"
+        return f"    PASS (P95 < 3dB): {'YES' if p95 < 3.0 else 'NO'}"
+
     def _corr(utc):
         """Apply the rollover offset to a DIAG-side UTC (None-safe)."""
         return utc + rollover if utc is not None else None
 
+    if args.nmea:
+        print_same_receiver_check(by_source, scored, args.nmea)
+
     # --- Position comparison (all matched pairs) ---
-    if positions and fixes:
+    if all_positions and fixes:
         print(f"=== Position Comparison (all matched epochs) ===")
+        if scored is None:
+            print("  no pos_source 8 or 2 fix to score")
+        else:
+            print(f"  Scored DIAG fix: {pos_source_label(scored)}")
+        counts = Counter(p.get('pos_source') for p in all_positions)
+        if len(counts) > 1 or scored is None:
+            print("  DIAG fixes in the capture (mean offset from the reference, scatter about it):")
+            for source, n_records in sorted(counts.items(), key=lambda c: (
+                    _FIX_SOURCES.index(c[0]) if c[0] in _FIX_SOURCES else 9, str(c[0]))):
+                line = f"    {pos_source_label(source)}: "
+                if source not in _FIX_SOURCES:
+                    line += f"{n_records} records, not a satellite fix"
+                else:
+                    off = reference_offsets(by_source.get(source, []), fix_index, _corr)
+                    line += f"n={len(off.dist)}"
+                    if off.dist:
+                        line += f", {off.mean_text()}, scatter {off.scatter_text()}"
+                print(line + ("  <- scored" if source == scored else ""))
+    if positions and fixes:
         # DIAG PositionReport alt_m is ellipsoidal (HAE, height above WGS84).
         # gpsd TPV historically had ambiguous `alt` semantics: pre-3.20 it was
         # HAE; since 3.20 it's an alias for altMSL (orthometric). Prefer the
         # unambiguous `altHAE` when gpsd provides it so the comparison is
         # apples-to-apples; fall back to `alt` when altHAE is missing and
         # annotate the output so the geoid-undulation bias is traceable.
-        dists = []
-        alt_diffs = []
-        alt_field_used = None
-        for pos in positions:
-            utc = _corr(gps_to_utc(pos['gps_week'], pos['gps_tow_ms']))
-            fix, dt = _find_closest(fixes, utc, gpsd_time)
-            if fix is None:
-                continue
-            dist = haversine_m(pos['lat_deg'], pos['lon_deg'], fix['lat'], fix['lon'])
-            if 'altHAE' in fix:
-                gpsd_alt = fix['altHAE']
-                alt_field_used = 'altHAE'
-            elif 'alt' in fix:
-                gpsd_alt = fix['alt']
-                alt_field_used = alt_field_used or 'alt (ambiguous — may be orthometric)'
-            else:
-                gpsd_alt = pos['alt_m']
-                alt_field_used = alt_field_used or 'none (falling back to DIAG)'
-            alt_diff = pos['alt_m'] - gpsd_alt
-            dists.append(dist)
-            alt_diffs.append(alt_diff)
+        off = reference_offsets(positions, fix_index, _corr)
+        if any('altHAE' in f for f in fixes):
+            alt_field_used = 'altHAE'
+        elif any('alt' in f for f in fixes):
+            alt_field_used = 'alt (ambiguous — may be orthometric)'
+        else:
+            alt_field_used = 'none'
+        dists, alt_diffs = off.dist, off.up
 
         if dists:
             print(f"  Matched epochs: {len(dists)}")
-            print(f"  Horizontal distance — mean: {sum(dists)/len(dists):.2f}m, median: {sorted(dists)[len(dists)//2]:.2f}m, max: {max(dists):.2f}m")
-            print(f"  Altitude difference (DIAG HAE − gpsd {alt_field_used}) — mean: {sum(alt_diffs)/len(alt_diffs):.2f}m, std: {(sum((x-sum(alt_diffs)/len(alt_diffs))**2 for x in alt_diffs)/len(alt_diffs))**0.5:.2f}m")
-            if alt_field_used and 'alt (ambiguous' in alt_field_used:
+            print(f"  Horizontal distance — mean: {_mean(dists):.2f}m, median: {sorted(dists)[len(dists)//2]:.2f}m, max: {max(dists):.2f}m")
+            if alt_diffs:
+                print(f"  Altitude difference (DIAG HAE − gpsd {alt_field_used}) — mean: {_mean(alt_diffs):.2f}m, std: {_rms_about_mean(alt_diffs):.2f}m")
+            if 'ambiguous' in alt_field_used:
                 print(f"    NOTE: gpsd reported `alt` only (no altHAE). Expect ~|N| m bias from geoid undulation if gpsd is orthometric.")
-            print(f"  PASS horizontal (mean<5m): {'YES' if sum(dists)/len(dists) < 5.0 else 'NO'}")
+            if separate:
+                print(f"  Mean offset (DIAG − reference): {off.mean_text()}")
+                print(f"  Scatter about it: {off.scatter_text()}")
+                print(f"    No limit applies: the offset includes the distance between the antennas.")
+            else:
+                print(f"  PASS horizontal (mean<5m): {'YES' if _mean(dists) < 5.0 else 'NO'}")
 
         # Show one representative sample
         mid = positions[len(positions)//2]
         mid_utc = _corr(gps_to_utc(mid['gps_week'], mid['gps_tow_ms']))
-        mid_fix, mid_dt = _find_closest(fixes, mid_utc, gpsd_time)
+        mid_fix, mid_dt = fix_index.nearest(mid_utc)
         if mid_fix:
             print(f"\n  Sample (mid-capture, Δt={mid_dt:.3f}s):")
             print(f"    DIAG: {mid['lat_deg']:.8f}, {mid['lon_deg']:.8f}, alt={mid['alt_m']:.1f}m, HDOP={mid['hdop']:.2f}")
@@ -636,50 +1015,27 @@ def main(argv=None):
         all_az_errors_unfilt = []   # all SVs — shown for reference
         all_el_errors = []
         all_cn0_errors = []
+        cno_by_el = []
         per_sv_errors = defaultdict(lambda: {'az': [], 'el': [], 'cn0': []})
         matched_epochs = 0
-
-        timed_skys = [s for s in skys if 'time' in s]
-
-        # If SKY reports lack timestamps (e.g., LG290P), assign from nearest TPV
-        if not timed_skys and fixes:
-            sky_with_sats = [s for s in skys if s.get('satellites')]
-            for i, sky in enumerate(sky_with_sats):
-                # Assign time from the closest TPV by position in the stream
-                # (SKY and TPV alternate at ~1Hz, so nearest TPV by index is close enough)
-                fix_idx = min(i, len(fixes) - 1)
-                if 'time' in fixes[fix_idx]:
-                    sky['time'] = fixes[fix_idx]['time']
-            timed_skys = [s for s in sky_with_sats if 'time' in s]
 
         for meas in measurements:
             week, ms = _meas_gps_time(meas)
             if week is None:
                 continue
             meas_utc = _corr(gps_to_utc(week, ms))
-            sky, dt = _find_closest(timed_skys, meas_utc, gpsd_time)
+            sky, dt = sky_index.nearest(meas_utc)
             if sky is None:
                 continue
             matched_epochs += 1
 
-            gpsd_svs = {}
-            for sat in sky.get('satellites', []):
-                if sat.get('gnssid', 0) == 0:
-                    # LG290P emits one SKY entry per PRN per signal band
-                    # (no sigid / sigid=1 = L1 C/A, sigid=3 = L2C, sigid=7 = L5).
-                    # DIAG GpsMeasurementReport (0x1477) is L1-only, so filter
-                    # to L1 before the C/N0 compare or the last-seen band wins
-                    # the dict slot and inflates apparent deltas by 10+ dB.
-                    sigid = sat.get('sigid')
-                    if sigid is not None and sigid != 1:
-                        continue
-                    gpsd_svs[sat['PRN']] = sat
+            gpsd_svs = sky_l1_sats(sky, 0)
 
             for sv in meas['svs']:
                 sv_id = sv['sv_id']
                 if sv_id not in gpsd_svs or sv['el_deg'] < 0:
                     continue
-                gsv = gpsd_svs[sv_id]
+                gsv, same_band = gpsd_svs[sv_id]
                 # `cno_db` from the diaggrok 0x1477 / 0x1480 parsers is
                 # already in dB-Hz — no scaling needed.  Older captures incorrectly left it in 0.1 dB
                 # units; this code used to divide by 10 to compensate.
@@ -695,10 +1051,12 @@ def main(argv=None):
                 if sv['el_deg'] <= _AZ_EL_MAX:
                     all_az_errors.append(abs(daz))
                 all_el_errors.append(abs(d_el))
-                all_cn0_errors.append(abs(dcn0))
                 per_sv_errors[sv_id]['az'].append(daz)
                 per_sv_errors[sv_id]['el'].append(d_el)
-                per_sv_errors[sv_id]['cn0'].append(dcn0)
+                if same_band and d_cn0 > 0 and gsv.get('ss', 0) > 0:
+                    all_cn0_errors.append(abs(dcn0))
+                    cno_by_el.append((sv['el_deg'], dcn0))
+                    per_sv_errors[sv_id]['cn0'].append(dcn0)
 
         print(f"  Matched epochs: {matched_epochs}")
         print(f"  Total SV comparisons: {len(all_az_errors)}")
@@ -713,7 +1071,6 @@ def main(argv=None):
 
             az_mean, az_std, az_max, az_p95 = stats(all_az_errors) if all_az_errors else (0.0, 0.0, 0.0, 0.0)
             el_mean, el_std, el_max, el_p95 = stats(all_el_errors)
-            cn0_mean, cn0_std, cn0_max, cn0_p95 = stats(all_cn0_errors)
             n_filt = len(all_az_errors)
             n_zenith = len(all_az_errors_unfilt) - n_filt
 
@@ -724,7 +1081,11 @@ def main(argv=None):
                 az_u_mean, az_u_std, az_u_max, az_u_p95 = stats(all_az_errors_unfilt)
                 print(f"  {'Azimuth (all)':>12} | {az_u_mean:6.2f} {az_u_std:6.2f} {az_u_p95:6.2f} {az_u_max:6.2f} | (reference; {n_zenith} near-zenith SV-epochs excluded)")
             print(f"  {'Elevation (°)':>12} | {el_mean:6.2f} {el_std:6.2f} {el_p95:6.2f} {el_max:6.2f} | ±3°       | {'YES' if el_p95 <= 3.0 else 'NO'}")
-            print(f"  {'C/N0 (dB)':>12} | {cn0_mean:6.2f} {cn0_std:6.2f} {cn0_p95:6.2f} {cn0_max:6.2f} | ±3dB      | {'YES' if cn0_p95 <= 3.0 else 'NO'}")
+            if all_cn0_errors:
+                cn0_mean, cn0_std, cn0_max, cn0_p95 = stats(all_cn0_errors)
+                print(f"  {'C/N0 (dB)':>12} | {cn0_mean:6.2f} {cn0_std:6.2f} {cn0_p95:6.2f} {cn0_max:6.2f} | {'—   ' if separate else '±3dB'}      | {cno_verdict(cn0_p95 <= 3.0)}")
+                if separate:
+                    print_cno_by_elevation(cno_by_el)
 
             print(f"\n  Per-SV breakdown (mean signed error):")
             print(f"  {'SV':>4} | {'N':>4} | {'Az bias':>8} {'El bias':>8} {'CN0 bias':>9}")
@@ -734,23 +1095,17 @@ def main(argv=None):
                 n = len(e['az'])
                 az_bias = sum(e['az'])/n
                 el_bias = sum(e['el'])/n
-                cn0_bias = sum(e['cn0'])/n
-                print(f"  G{sv_id:02d} | {n:4d} | {az_bias:+8.2f} {el_bias:+8.2f} {cn0_bias:+9.2f}")
+                cn0_bias = f"{_mean(e['cn0']):+9.2f}" if e['cn0'] else f"{'n/a':>9}"
+                print(f"  G{sv_id:02d} | {n:4d} | {az_bias:+8.2f} {el_bias:+8.2f} {cn0_bias}")
 
         # Show one detailed epoch
         print(f"\n  --- Detailed sample (mid-capture) ---")
         meas = measurements[len(measurements)//2]
         week, ms = _meas_gps_time(meas)
         meas_utc = _corr(gps_to_utc(week, ms)) if week is not None else None
-        sky, dt = _find_closest(timed_skys, meas_utc, gpsd_time) if meas_utc else (None, 0)
+        sky, dt = sky_index.nearest(meas_utc) if meas_utc else (None, 0)
         if sky:
-            # L1-only filter to match 0x1477 GPS L1 measurements.
-            gpsd_svs = {
-                s['PRN']: s
-                for s in sky.get('satellites', [])
-                if s.get('gnssid', 0) == 0
-                and (s.get('sigid') is None or s.get('sigid') == 1)
-            }
+            gpsd_svs = {svid: sat for svid, (sat, l1) in sky_l1_sats(sky, 0).items() if l1}
             print(f"  Time delta: {dt:.3f}s, DIAG SVs: {len(meas['svs'])}, gpsd GPS SVs: {len(gpsd_svs)}")
             print(f"  {'SV':>4} | {'DIAG Az':>8} {'gpsd Az':>8} {'dAz':>6} | {'DIAG El':>8} {'gpsd El':>8} {'dEl':>6} | {'DIAG CN0':>8} {'gpsd CN0':>8} {'dCN0':>6}")
             for sv in meas['svs']:
@@ -761,22 +1116,13 @@ def main(argv=None):
                     daz = sv['az_deg'] - gsv.get('az', 0)
                     if daz > 180: daz -= 360
                     if daz < -180: daz += 360
-                    print(f"  G{sv_id:02d} | {sv['az_deg']:8.1f} {gsv['az']:8.1f} {daz:+6.1f} | {sv['el_deg']:8.1f} {gsv['el']:8.1f} {sv['el_deg']-gsv['el']:+6.1f} | {d_cn0:8.1f} {gsv['ss']:8.1f} {d_cn0-gsv['ss']:+6.1f}")
+                    print(f"  G{sv_id:02d} | {sv['az_deg']:8.1f} {gsv['az']:8.1f} {daz:+6.1f} | {sv['el_deg']:8.1f} {gsv['el']:8.1f} {sv['el_deg']-gsv['el']:+6.1f} | {d_cn0:8.1f} {gsv.get('ss', 0):8.1f} {d_cn0-gsv.get('ss', 0):+6.1f}")
                 else:
                     print(f"  G{sv_id:02d} | {sv['az_deg']:8.1f} {'n/a':>8} {'':>6} | {sv['el_deg']:8.1f} {'n/a':>8} {'':>6} | {d_cn0:8.1f} {'n/a':>8} {'':>6}")
 
     # --- OEM DRE multi-constellation comparison ---
     if oemdre:
         print(f"\n=== OEM DRE Multi-Constellation Analysis ===")
-        timed_skys = [s for s in skys if 'time' in s and s.get('satellites')]
-        # gnssid mapping for gpsd: 0=GPS, 6=GLONASS, 2=Galileo, 3=BeiDou
-        GNSSID_MAP = {'GPS': 0, 'GLONASS': 6, 'Galileo': 2, 'BeiDou': 3}
-        # DIAG SV ID to gpsd PRN mapping:
-        #   GPS: 1-32 → PRN 1-32
-        #   GLONASS: 65-96 → slot 1-32 (subtract 64), gpsd uses svid 1-32 with gnssid=6
-        #   Galileo: 301-336 → E01-E36
-        #   BeiDou: 201-237 → C01-C37
-
         # Pre-compute a concurrent GPS-slot week for GLONASS fallback:
         # GLONASS reports emit gps_week=0, so they need the current GPS
         # slot's week as a time reference.
@@ -787,9 +1133,10 @@ def main(argv=None):
             const_reports = oemdre_by_const.get(const_name, [])
             if not const_reports:
                 continue
-            gnssid = GNSSID_MAP.get(const_name)
+            gnssid = _GNSSID[const_name]
 
             all_az, all_az_unfilt, all_el, all_cn0 = [], [], [], []
+            cno_by_el = []
             per_sv = defaultdict(lambda: {'az': [], 'el': [], 'cn0': []})
             matched = 0
             reports_with_svs = 0
@@ -804,42 +1151,21 @@ def main(argv=None):
                 utc = _corr(_resolve_oemdre_utc(report, gps_week_ctx=gps_week_ctx))
                 if utc is None:
                     continue
-                sky, dt = _find_closest(timed_skys, utc, gpsd_time)
+                sky, dt = sky_index.nearest(utc)
                 if sky is None:
                     continue
                 matched += 1
 
-                # Build gpsd SV lookup for this constellation.
-                # For GPS, OEM DRE GpsDreMeasReport entries are L1-only, so
-                # filter the LG290P SKY multi-band emissions to sigid=1 (L1 C/A)
-                # to avoid the last-seen band overwriting L1 and inflating
-                # apparent C/N0 deltas. Non-GPS constellations keep
-                # vendor-specific signal-band semantics and are left untouched.
-                gpsd_svs = {}
-                for sat in sky.get('satellites', []):
-                    if sat.get('gnssid') != gnssid:
-                        continue
-                    if const_name == 'GPS':
-                        sigid = sat.get('sigid')
-                        if sigid is not None and sigid != 1:
-                            continue
-                    gpsd_svs[sat.get('svid', sat.get('PRN', 0))] = sat
+                gpsd_svs = sky_l1_sats(sky, gnssid)
 
                 for sv in report['svs']:
                     sv_id = sv['sv_id']
-                    # Map DIAG SV ID to gpsd svid
-                    if const_name == 'GLONASS':
-                        gpsd_id = sv_id - 64  # DIAG 65-96 → gpsd slot 1-32
-                    elif const_name == 'Galileo':
-                        gpsd_id = sv_id - 300  # DIAG 301-336 → gpsd E01-E36
-                    elif const_name == 'BeiDou':
-                        gpsd_id = sv_id - 200  # DIAG 201-237 → gpsd C01-C37
-                    else:
-                        gpsd_id = sv_id  # GPS: same
-
+                    name, gpsd_id = diag_sv(sv_id)
+                    if name != const_name:
+                        continue
                     if gpsd_id not in gpsd_svs or sv['el_deg'] < 0:
                         continue
-                    gsv = gpsd_svs[gpsd_id]
+                    gsv, same_band = gpsd_svs[gpsd_id]
                     d_cn0 = sv['cno_db']  # OEM DRE cno_db already scaled by dispatch()
 
                     daz = sv['az_deg'] - gsv.get('az', 0)
@@ -852,10 +1178,12 @@ def main(argv=None):
                     if sv['el_deg'] <= _AZ_EL_MAX:
                         all_az.append(abs(daz))
                     all_el.append(abs(d_el))
-                    all_cn0.append(abs(dcn0))
                     per_sv[sv_id]['az'].append(daz)
                     per_sv[sv_id]['el'].append(d_el)
-                    per_sv[sv_id]['cn0'].append(dcn0)
+                    if same_band and d_cn0 > 0 and gsv.get('ss', 0) > 0:
+                        all_cn0.append(abs(dcn0))
+                        cno_by_el.append((sv['el_deg'], dcn0))
+                        per_sv[sv_id]['cn0'].append(dcn0)
 
             if not all_az_unfilt:
                 reason = oemdre_no_comparison_reason(
@@ -870,7 +1198,6 @@ def main(argv=None):
                 return mean, std, max(arr), sorted(arr)[int(n*0.95)]
 
             el_m, el_s, el_x, el_p = stats(all_el)
-            cn_m, cn_s, cn_x, cn_p = stats(all_cn0)
 
             print(f"\n  {const_name}: {len(const_reports)} reports, {matched} time-matched, {len(all_az_unfilt)} SV comparisons")
             print(f"  {'Metric':>12} | {'Mean':>6} {'Std':>6} {'P95':>6} {'Max':>6} | Pass")
@@ -886,14 +1213,19 @@ def main(argv=None):
                 az_u_m, az_u_s, az_u_x, az_u_p = stats(all_az_unfilt)
                 print(f"  {'Azimuth (all)':>12} | {az_u_m:6.2f} {az_u_s:6.2f} {az_u_p:6.2f} {az_u_x:6.2f} | (no SVs at el≤{int(_AZ_EL_MAX)}°)")
             print(f"  {'Elevation (°)':>12} | {el_m:6.2f} {el_s:6.2f} {el_p:6.2f} {el_x:6.2f} | {'YES' if el_p <= 3.0 else 'NO'}")
-            print(f"  {'C/N0 (dB)':>12} | {cn_m:6.2f} {cn_s:6.2f} {cn_p:6.2f} {cn_x:6.2f} | {'YES' if cn_p <= 3.0 else 'NO'}")
+            if all_cn0:
+                cn_m, cn_s, cn_x, cn_p = stats(all_cn0)
+                print(f"  {'C/N0 (dB)':>12} | {cn_m:6.2f} {cn_s:6.2f} {cn_p:6.2f} {cn_x:6.2f} | {cno_verdict(cn_p <= 3.0)}")
+                if separate:
+                    print_cno_by_elevation(cno_by_el)
 
             # Per-SV
             prefix = {'GPS': 'G', 'GLONASS': 'R', 'Galileo': 'E', 'BeiDou': 'C'}.get(const_name, '?')
             for sv_id in sorted(per_sv.keys()):
                 e = per_sv[sv_id]
                 n = len(e['az'])
-                print(f"    {prefix}{sv_id:03d} | n={n:3d} | az={sum(e['az'])/n:+6.2f} el={sum(e['el'])/n:+6.2f} cn0={sum(e['cn0'])/n:+6.2f}")
+                cn0 = f"{_mean(e['cn0']):+6.2f}" if e['cn0'] else 'n/a'
+                print(f"    {prefix}{sv_id:03d} | n={n:3d} | az={sum(e['az'])/n:+6.2f} el={sum(e['el'])/n:+6.2f} cn0={cn0}")
 
 
     # --- MSM7 per-signal CNR comparison ---
@@ -977,7 +1309,7 @@ def main(argv=None):
                     p95 = sorted(abs_errors)[int(n * 0.95)]
                     print(f"\n  GPS L1 (0x1477 vs MSM7 sigid=2): {n} comparisons across {matched_epochs} epochs")
                     print(f"    Mean |error|: {mean_abs:.2f} dB, bias: {mean_signed:+.2f} dB, P95: {p95:.2f} dB, max: {max(abs_errors):.2f} dB")
-                    print(f"    PASS (P95 < 3dB): {'YES' if p95 < 3.0 else 'NO'}")
+                    print(cno_gate_line(p95))
 
             # Compare OEM DRE reports against MSM7 per-signal
             if oemdre:
@@ -985,13 +1317,6 @@ def main(argv=None):
                 oemdre_to_msm = {
                     'GPS': (0, 2), 'GLONASS': (6, 2), 'Galileo': (2, 2), 'BeiDou': (3, 2),
                 }
-                # DIAG SV ID → MSM7 PRN mapping
-                def diag_to_prn(sv_id, const):
-                    if const == 'GLONASS': return sv_id - 64
-                    if const == 'Galileo': return sv_id - 300 if sv_id > 300 else sv_id
-                    if const == 'BeiDou': return sv_id - 200 if sv_id > 200 else sv_id
-                    return sv_id
-
                 for const_name in ['GPS', 'GLONASS', 'Galileo', 'BeiDou']:
                     reports = oemdre_by_const.get(const_name, [])
                     if not reports:
@@ -1017,6 +1342,8 @@ def main(argv=None):
                         dow = int(days_since_epoch) % 7  # day-of-week (GPS week starts Sunday)
                         secs_into_day = (gps_time - GPS_EPOCH).total_seconds() - int(days_since_epoch) * 86400
                         ms = int((dow * 86400 + secs_into_day) * 1000)
+                        if const_name == 'BeiDou':      # MSM7 1127 is in BeiDou time
+                            ms = (ms - _BDT_LAG_MS) % _WEEK_MS
                         best_tow = None
                         best_dt = float('inf')
                         for tow in msm7_lookup:
@@ -1031,7 +1358,7 @@ def main(argv=None):
                         for sv in report.get('svs', []):
                             if sv['cno_db'] <= 0 or sv['el_deg'] < 0:
                                 continue
-                            prn = diag_to_prn(sv['sv_id'], const_name)
+                            _, prn = diag_sv(sv['sv_id'])
                             msm_cn0 = msm_cells.get((msm_gnssid, prn, msm_sigid))
                             if msm_cn0 is not None:
                                 cn0_errors.append(sv['cno_db'] - msm_cn0)
@@ -1044,7 +1371,7 @@ def main(argv=None):
                         p95 = sorted(abs_errors)[int(n * 0.95)]
                         print(f"\n  OEM DRE {const_name} L1 vs MSM7: {n} comparisons, {matched} epochs")
                         print(f"    Mean |error|: {mean_abs:.2f} dB, bias: {mean_signed:+.2f} dB, P95: {p95:.2f} dB")
-                        print(f"    PASS (P95 < 3dB): {'YES' if p95 < 3.0 else 'NO'}")
+                        print(cno_gate_line(p95))
 
 
 if __name__ == '__main__':

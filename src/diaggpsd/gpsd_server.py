@@ -5,8 +5,14 @@ for standard clients such as gpspipe, cgps, and GNSS analysis tools.
 
 Protocol summary:
   On connect  → send VERSION
-  On ?WATCH=  → send WATCH ack, begin streaming TPV/SKY to this client
+  ?WATCH=     → send DEVICES and WATCH, start or stop streaming to this client
+  ?POLL       → send the latest TPV and SKY, if they are recent
+  ?DEVICES    → send the device list (?DEVICE and ?VERSION also answer)
   Push        → send TPV (position) and SKY (satellite view) to all watchers
+
+A push only queues bytes: each client has its own writer thread, so a client
+that stops reading cannot hold up the DIAG loop or the other clients. Once its
+queue is full it is disconnected.
 
 GPS epoch:  1980-01-06 00:00:00 UTC
 Leap seconds: 18 (valid since June 2017; update when a new leap second occurs)
@@ -23,20 +29,34 @@ import datetime
 import json
 import logging
 import math
+import re
 import socket
 import threading
 import time
 from typing import TYPE_CHECKING
 
+from .nmea import is_fix
+from .sky import SkyMerger
+
 if TYPE_CHECKING:
-    from .gnss_packets import (GlonassMeasurementReport, GpsMeasurementReport,
-                               PositionReport)
+    from .gnss_packets import PositionReport
 
 logger = logging.getLogger(__name__)
 
 # GPS epoch and leap seconds for UTC conversion
 _GPS_EPOCH = datetime.datetime(1980, 1, 6, 0, 0, 0, tzinfo=datetime.timezone.utc)
 _LEAP_SECONDS = 18  # as of June 2017
+
+DEVICE = 'diaggpsd'         # the one device path this server reports
+
+# Longest request kept while waiting for its end. gpsd documents 80 characters;
+# real clients send longer WATCH objects.
+_MAX_REQUEST = 4096
+# Bytes a client may fall behind by, on top of the socket buffers, before it is
+# disconnected: minutes of live reports, or a burst of some thousands of them.
+_MAX_BACKLOG = 1 << 20
+
+_COMMAND_RE = re.compile(r'\?([A-Z]+)\s*(?:=(.*))?', re.DOTALL)
 
 
 def _valid_dop(value: float | None) -> float | None:
@@ -46,12 +66,120 @@ def _valid_dop(value: float | None) -> float | None:
     return value
 
 
+def _iso(dt: datetime.datetime) -> str:
+    return dt.strftime('%Y-%m-%dT%H:%M:%S.%f')[:-3] + 'Z'
+
+
+def _now_iso() -> str:
+    return _iso(datetime.datetime.now(datetime.timezone.utc))
+
+
 def _gps_to_utc_iso(week: int, tow_ms: int) -> str:
     """Convert GPS week + time-of-week (ms) to ISO 8601 UTC string."""
-    dt = (_GPS_EPOCH
-          + datetime.timedelta(weeks=week)
-          + datetime.timedelta(seconds=tow_ms * 1e-3 - _LEAP_SECONDS))
-    return dt.strftime('%Y-%m-%dT%H:%M:%S.%f')[:-3] + 'Z'
+    return _iso(_GPS_EPOCH
+                + datetime.timedelta(weeks=week)
+                + datetime.timedelta(seconds=tow_ms * 1e-3 - _LEAP_SECONDS))
+
+
+def _encode(obj: dict) -> bytes:
+    return (json.dumps(obj, separators=(',', ':')) + '\r\n').encode()
+
+
+def _split_commands(buf: bytes) -> tuple[list[str], bytes]:
+    """(complete commands, unfinished rest) of the bytes received so far.
+
+    A command ends at a newline, or at a ';' outside a JSON string. One line
+    may hold several commands, and the last ';' needs no newline after it.
+    """
+    commands: list[str] = []
+    start = 0
+    quoted = escaped = False
+    for i, ch in enumerate(buf):
+        if ch in b'\r\n' or (ch == 0x3B and not quoted):         # ;
+            command = buf[start:i].strip()
+            if command:
+                commands.append(command.decode(errors='replace'))
+            start = i + 1
+            quoted = escaped = False
+        elif escaped:
+            escaped = False
+        elif ch == 0x5C and quoted:                              # backslash
+            escaped = True
+        elif ch == 0x22:                                         # "
+            quoted = not quoted
+    return commands, buf[start:]
+
+
+class _Client:
+    """One connection. Everything sent goes through a bounded queue that a
+    writer thread empties, so send() never waits and messages never mix."""
+
+    def __init__(self, sock: socket.socket, name: str):
+        self.sock = sock
+        self.name = name
+        self._cond = threading.Condition()
+        self._queue: list[bytes] = []
+        self._queued = 0            # bytes in _queue
+        self._finishing = False     # no more input: send what is queued, then end
+        self._dead = False
+        self._writer = threading.Thread(target=self._write_loop, daemon=True,
+                                        name=f'gpsd-writer-{name}')
+        self._writer.start()
+
+    def send(self, data: bytes) -> None:
+        """Queue one whole message. Disconnects a client that is too far behind."""
+        with self._cond:
+            if self._dead:
+                return
+            # One message always fits, whatever its size.
+            if not self._queue or self._queued + len(data) <= _MAX_BACKLOG:
+                self._queue.append(data)
+                self._queued += len(data)
+                self._cond.notify()
+                return
+        logger.warning(f"gpsd client {self.name} is not reading; disconnecting it")
+        self.disconnect()
+
+    def _write_loop(self) -> None:
+        while True:
+            with self._cond:
+                while not (self._queue or self._dead or self._finishing):
+                    self._cond.wait()
+                if self._dead or not self._queue:
+                    return
+                # Everything at once: a send per message would fall behind a
+                # busy DIAG loop and make a client that does read look stalled.
+                data = b''.join(self._queue)
+                self._queue.clear()
+                self._queued = 0
+            try:
+                self.sock.sendall(data)
+            except OSError:
+                self.disconnect()
+                return
+
+    def disconnect(self) -> None:
+        """Drop the connection now. Wakes both threads; close() frees the socket."""
+        with self._cond:
+            self._dead = True
+            self._queue.clear()
+            self._queued = 0
+            self._cond.notify()
+        try:
+            self.sock.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass
+
+    def close(self) -> None:
+        """Send what is queued, then close. Only the reading thread calls this,
+        so the socket is never closed under a thread that still uses it."""
+        with self._cond:
+            self._finishing = True
+            self._cond.notify()
+        self._writer.join(timeout=2.0)
+        self.disconnect()
+        self._writer.join(timeout=2.0)
+        self.sock.close()
 
 
 class GpsdServer:
@@ -65,6 +193,13 @@ class GpsdServer:
         'proto_minor': 14,
     }
 
+    # A POLL reply carries a TPV or SKY only up to this age, and the device
+    # counts as active only this long after its last report (reports are 1 Hz).
+    FRESH_S = 5.0
+
+    # How long a band stays in the SKY after its last report; see SkyMerger.
+    SKY_SOURCE_TTL_S = 2.5
+
     def __init__(self, host: str = '0.0.0.0', port: int = 2947):
         self._host = host
         self._port = port
@@ -72,25 +207,29 @@ class GpsdServer:
         self._accept_thread: threading.Thread | None = None
         self._running = False
 
-        self._watchers: set[socket.socket] = set()
-        self._watchers_lock = threading.Lock()
+        self._clients: set[_Client] = set()
+        self._watchers: set[_Client] = set()
+        self._clients_lock = threading.Lock()       # guards both sets
 
         # Last known DOP values (updated from PositionReport); None = no DOP
         self._hdop: float | None = None
         self._vdop: float | None = None
         self._pdop: float | None = None
 
-        # Latest satellite list per measurement source (one log code, or one
-        # OEM DRE constellation), stamped with time.monotonic(). Each SKY
-        # carries the union of the sources seen within SKY_SOURCE_TTL_S, so a
-        # per-band report (E5a, B2a) adds to the L1 view instead of replacing
-        # it: a gpsd client treats every SKY as the whole sky.
-        self._sky_sources: dict[object, tuple[float, list[dict]]] = {}
         self._clock = time.monotonic
+        self._sky = SkyMerger(ttl_s=self.SKY_SOURCE_TTL_S, clock=lambda: self._clock())
+
+        # Latest (clock, message) of each kind, for ?POLL, and the UTC time the
+        # current run of reports began. Written by the DIAG loop, read by the
+        # client threads; each is replaced whole.
+        self._last_tpv: tuple[float, dict] | None = None
+        self._last_sky: tuple[float, dict] | None = None
+        self._activated = ''
 
     def start(self) -> None:
         """Start the server in a background accept thread."""
-        self._server_sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        family = socket.AF_INET6 if ':' in self._host else socket.AF_INET
+        self._server_sock = socket.socket(family, socket.SOCK_STREAM)
         self._server_sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         self._server_sock.bind((self._host, self._port))
         self._server_sock.listen(8)
@@ -109,13 +248,11 @@ class GpsdServer:
                 self._server_sock.close()
             except Exception:
                 pass
-        with self._watchers_lock:
-            for sock in list(self._watchers):
-                try:
-                    sock.close()
-                except Exception:
-                    pass
+        with self._clients_lock:
+            clients = list(self._clients)
             self._watchers.clear()
+        for client in clients:
+            client.disconnect()
 
     def _accept_loop(self) -> None:
         while self._running:
@@ -126,105 +263,124 @@ class GpsdServer:
             except OSError:
                 break
             logger.debug(f"gpsd client connected from {addr}")
+            conn.settimeout(None)
+            client = _Client(conn, f'{addr[0]}:{addr[1]}')
+            with self._clients_lock:
+                self._clients.add(client)
             t = threading.Thread(
-                target=self._client_handler, args=(conn, addr),
+                target=self._client_handler, args=(client,),
                 daemon=True, name=f'gpsd-client-{addr[1]}')
             t.start()
 
-    def _send_json(self, sock: socket.socket, obj: dict) -> bool:
-        """Send a JSON line to a client. Returns False if the send fails."""
-        try:
-            data = (json.dumps(obj, separators=(',', ':')) + '\r\n').encode()
-            sock.sendall(data)
-            return True
-        except OSError:
-            return False
-
-    def _client_handler(self, conn: socket.socket, addr) -> None:
-        """Handle a single gpsd client connection."""
-        conn.settimeout(None)
-        # Send VERSION on connect
-        if not self._send_json(conn, self.VERSION_MSG):
-            conn.close()
-            return
-
+    def _client_handler(self, client: _Client) -> None:
+        """Read one client's commands until it disconnects."""
+        client.send(_encode(self.VERSION_MSG))
         buf = b''
         try:
-            while True:
-                chunk = conn.recv(4096)
-                if not chunk:
+            while chunk := client.sock.recv(4096):
+                commands, buf = _split_commands(buf + chunk)
+                for command in commands:
+                    self._handle_command(client, command)
+                if len(buf) > _MAX_REQUEST:
+                    logger.debug(f"gpsd client {client.name}: request too long")
                     break
-                buf += chunk
-                while b'\n' in buf:
-                    line, buf = buf.split(b'\n', 1)
-                    line = line.strip()
-                    if not line:
-                        continue
-                    self._handle_command(conn, line.decode(errors='replace'))
         except OSError:
             pass
         finally:
-            with self._watchers_lock:
-                self._watchers.discard(conn)
-            conn.close()
-            logger.debug(f"gpsd client {addr} disconnected")
+            with self._clients_lock:
+                self._clients.discard(client)
+                self._watchers.discard(client)
+            client.close()
+            logger.debug(f"gpsd client {client.name} disconnected")
 
-    def _handle_command(self, conn: socket.socket, command: str) -> None:
-        """Process a single gpsd client command."""
-        if command.startswith('?WATCH'):
-            # Parse optional JSON argument: ?WATCH={"enable":true,...}
-            enable = True
-            if '=' in command:
-                try:
-                    args = json.loads(command.split('=', 1)[1])
-                    enable = args.get('enable', True)
-                except (json.JSONDecodeError, IndexError):
-                    pass
+    def _handle_command(self, client: _Client, command: str) -> None:
+        """Process a single gpsd client command (without its ';')."""
+        def reply(obj: dict) -> None:
+            client.send(_encode(obj))
 
+        m = _COMMAND_RE.fullmatch(command)
+        name = m[1] if m else None
+        args: object = {}
+        if m and m[2] is not None:
+            try:
+                args = json.loads(m[2])
+            except (ValueError, RecursionError):
+                args = None
+        if not isinstance(args, dict):
+            reply({'class': 'ERROR', 'message': f'Invalid argument to ?{name}'})
+        elif name == 'WATCH':
+            enable = bool(args.get('enable', True))
+            if not enable:      # before the reply, so that no report follows it
+                with self._clients_lock:
+                    self._watchers.discard(client)
+            reply(self._devices())
+            reply({
+                'class': 'WATCH',
+                'enable': enable,
+                'json': True,
+                'nmea': False,
+                'raw': 0,
+                'scaled': False,
+                'timing': False,
+            })
             if enable:
-                with self._watchers_lock:
-                    self._watchers.add(conn)
-                watch_ack = {
-                    'class': 'WATCH',
-                    'enable': True,
-                    'json': True,
-                    'nmea': False,
-                    'raw': 0,
-                    'scaled': False,
-                    'timing': False,
-                }
-                self._send_json(conn, watch_ack)
-                logger.debug("gpsd client subscribed to WATCH")
-            else:
-                with self._watchers_lock:
-                    self._watchers.discard(conn)
+                with self._clients_lock:
+                    self._watchers.add(client)
+        elif name == 'DEVICES':
+            reply(self._devices())
+        elif name == 'DEVICE':
+            reply(self._devices()['devices'][0])
+        elif name == 'POLL':
+            reply(self._poll())
+        elif name == 'VERSION':
+            reply(self.VERSION_MSG)
+        else:
+            reply({'class': 'ERROR',
+                   'message': f"Unrecognized request '{command[:80]}'"})
 
-        elif command.startswith('?DEVICES') or command.startswith('?DEVICE'):
-            devices = {
-                'class': 'DEVICES',
-                'devices': [{'class': 'DEVICE', 'path': 'diaggpsd', 'activated': True}],
-            }
-            self._send_json(conn, devices)
+    # --- state for ?POLL and ?DEVICES ---
 
-        elif command.startswith('?POLL'):
-            # Respond with empty poll ack; we push data asynchronously
-            self._send_json(conn, {'class': 'POLL', 'time': '', 'active': 0, 'tpv': [], 'sky': []})
+    def _fresh(self, last: tuple[float, dict] | None) -> dict | None:
+        """The message of a (clock, message) pair, or None if missing or old."""
+        if last is None or self._clock() - last[0] > self.FRESH_S:
+            return None
+        return last[1]
+
+    def _is_active(self) -> bool:
+        return (self._fresh(self._last_tpv) or self._fresh(self._last_sky)) is not None
+
+    def _note_report(self) -> None:
+        """Call before storing a report: stamps the start of a run of reports."""
+        if not self._is_active():
+            self._activated = _now_iso()
+
+    def _devices(self) -> dict:
+        device = {'class': 'DEVICE', 'path': DEVICE}
+        if self._is_active():
+            device['activated'] = self._activated
+        return {'class': 'DEVICES', 'devices': [device]}
+
+    def _poll(self) -> dict:
+        tpv, sky = self._fresh(self._last_tpv), self._fresh(self._last_sky)
+        active = (tpv or sky) is not None
+        if active and tpv is None:
+            tpv = {'class': 'TPV', 'device': DEVICE, 'mode': 0}     # 0 = unknown
+        return {
+            'class': 'POLL',
+            'time': _now_iso(),
+            'active': int(active),
+            'tpv': [tpv] if tpv else [],
+            'sky': [sky] if sky else [],
+        }
 
     def _push_to_watchers(self, obj: dict) -> None:
-        """Broadcast a JSON object to all current watchers."""
-        dead: list[socket.socket] = []
-        with self._watchers_lock:
-            for sock in list(self._watchers):
-                if not self._send_json(sock, obj):
-                    dead.append(sock)
-        if dead:
-            with self._watchers_lock:
-                for sock in dead:
-                    self._watchers.discard(sock)
-                    try:
-                        sock.close()
-                    except Exception:
-                        pass
+        """Queue a JSON object for every current watcher. Never blocks."""
+        with self._clients_lock:
+            watchers = list(self._watchers)
+        if watchers:
+            data = _encode(obj)
+            for client in watchers:
+                client.send(data)
 
     # --- Public push API ---
 
@@ -232,6 +388,9 @@ class GpsdServer:
         """Convert a PositionReport to a TPV message and push to all watchers.
 
         Also updates the internally cached DOP values used by push_sky().
+        Values the record does not have are left out: gpsd clients treat a
+        missing field as unknown. There is no epv (vertical error in metres),
+        because 0x1476 has no grounded vertical uncertainty.
         """
         # Cache DOP for SKY messages. 0.0 and the 599584.9375 / 500.0 sentinels
         # mean "no DOP this epoch" (same window as Diag0x1476.to_dict).
@@ -239,30 +398,28 @@ class GpsdServer:
         self._vdop = _valid_dop(pos.vdop)
         self._pdop = _valid_dop(pos.pdop)
 
+        tpv: dict = {'class': 'TPV', 'device': DEVICE, 'mode': 1}
         # pos_source: 0=None 1=WLS 2=Kalman 3=Injected 4=DB(prediction) 8=combined.
         # 0 and 4 are not satellite fixes: a pos_source=4 epoch carries the
         # engine's prediction / cold-start seed (38N 117W) and must not be
         # published as a fix. An RM520N-GL-AP with no antenna emitted a
         # mode-2 TPV at the Nevada seed.
-        no_fix = (pos.pos_source in (0, 4)
-                  or getattr(pos, 'is_cold_start_seed', False))
-        if no_fix:
-            tpv: dict = {'class': 'TPV', 'mode': 1}
-        else:
-            mode = 3 if pos.pos_source in (2, 8) else 2
-            speed = math.sqrt(pos.vel_e ** 2 + pos.vel_n ** 2)
-            tpv = {
-                'class': 'TPV',
-                'mode': mode,
-                'lat': pos.lat_rad * 180.0 / math.pi,
-                'lon': pos.lon_rad * 180.0 / math.pi,
-                'alt': pos.alt_m,
-                'altHAE': pos.alt_m,
-                'speed': speed,
-                'track': pos.heading_rad * 180.0 / math.pi,
-            }
-            if self._vdop is not None:
-                tpv['epv'] = self._vdop
+        if is_fix(pos):
+            has_alt = math.isfinite(pos.alt_m)
+            tpv['mode'] = 3 if pos.pos_source in (2, 8) and has_alt else 2
+            tpv['lat'] = math.degrees(pos.lat_rad)
+            tpv['lon'] = math.degrees(pos.lon_rad)
+            if has_alt:
+                tpv['alt'] = tpv['altHAE'] = pos.alt_m
+            speed = math.hypot(pos.vel_e, pos.vel_n)
+            if math.isfinite(speed):
+                tpv['speed'] = speed
+            if math.isfinite(pos.vel_u):
+                tpv['climb'] = pos.vel_u
+            if abs(pos.heading_rad) <= 2 * math.pi:     # -999 = no heading
+                track = math.degrees(pos.heading_rad) % 360.0
+                # A tiny negative angle comes out of the modulo as 360.0.
+                tpv['track'] = track if track < 360.0 else 0.0
 
         # gps_week 0xFFFF = week unknown (rendered as year 3236 otherwise)
         if 0 < pos.gps_week < 0xFFFF:
@@ -271,39 +428,9 @@ class GpsdServer:
             except Exception:
                 pass
 
+        self._note_report()
+        self._last_tpv = (self._clock(), tpv)
         self._push_to_watchers(tpv)
-
-    # gpsd gnssid encoding (gpsd protocol 3.14+)
-    _GNSSID_GPS = 0
-    _GNSSID_GALILEO = 2
-    _GNSSID_BEIDOU = 3
-    _GNSSID_GLONASS = 6
-
-    # OEM DRE sequence number to gpsd gnssid mapping
-    _OEMDRE_SEQ_TO_GNSSID = {
-        1: _GNSSID_GPS,
-        2: _GNSSID_GLONASS,
-        3: _GNSSID_GALILEO,
-        4: _GNSSID_BEIDOU,
-    }
-
-    # A source's satellites stay in the merged SKY this long after its last
-    # report. Every measurement report diaggpsd reads is 1 Hz, so 2.5 s rides
-    # out one dropped epoch and still clears a band the receiver stops logging.
-    SKY_SOURCE_TTL_S = 2.5
-
-    # Second-band reports. sigid is gpsd's u-blox 9/10 numbering
-    # (gps.h satellite_t): Galileo 4 = E5aQ, BeiDou 7 = B2ap, the pilot
-    # components. 0x1C5F is grounded against the B2a pilot (RTCM MSM7 cell
-    # '5P'); the firmware's E5a print does not name a component, and
-    # the pilot is what a receiver tracks, so 0x1C60 is labelled E5aQ.
-    # gpsd numbers PRNs 301..336 (Galileo) and 401..463 (BeiDou), with svid
-    # the bare satellite number, as real gpsd 3.27 SKY output does.
-    _SECOND_BAND = {
-        'Diag0x1C60': (_GNSSID_GALILEO, 4, 300),
-        'Diag0x1C5F': (_GNSSID_BEIDOU, 7, 400),
-        'Diag0x1C5Fv0901': (_GNSSID_BEIDOU, 7, 400),
-    }
 
     def push_sky(self, meas) -> None:
         """Merge a measurement report into the sky view and push one SKY.
@@ -315,109 +442,19 @@ class GpsdServer:
 
         The SKY carries every source reported within SKY_SOURCE_TTL_S, so the
         L1 and second-band entries for one satellite appear side by side,
-        told apart by ``sigid`` as in gpsd's own multi-band output.
-
-        An L1 satellite is "used" if its carrier_noise > 0 and the
-        measurementNotUsable bit (bit 13) is not set in measurement_status.
-        Second-band entries are always ``used: false``: whether the engine
-        puts E5a / B2a into its fix is not decoded, and the L1 entry already
-        carries that satellite's usage.
+        told apart by ``sigid`` as in gpsd's own multi-band output. See sky.py
+        for the numbering and the meaning of ``used``.
         """
-        source_sats = self._sky_source_sats(meas)
-        if source_sats is None:
+        satellites = self._sky.update(meas)
+        if satellites is None:
             return
-        key, sats = source_sats
-        now = self._clock()
-        self._sky_sources[key] = (now, sats)
-        for k in [k for k, (t, _) in self._sky_sources.items()
-                  if now - t > self.SKY_SOURCE_TTL_S]:
-            del self._sky_sources[k]
-
-        sky: dict = {'class': 'SKY'}
+        sky: dict = {'class': 'SKY', 'device': DEVICE}
         for key, val in (('hdop', self._hdop), ('vdop', self._vdop),
                          ('pdop', self._pdop)):
             if val is not None:
                 sky[key] = val
-        sky['satellites'] = [s for _, sats in self._sky_sources.values()
-                             for s in sats]
+        sky['satellites'] = satellites
+
+        self._note_report()
+        self._last_sky = (self._clock(), sky)
         self._push_to_watchers(sky)
-
-    def _sky_source_sats(self, meas) -> tuple[object, list[dict]] | None:
-        """(source key, gpsd satellite dicts) for one report, or None to skip it."""
-        from .gnss_packets import OemdreMeasurementReport
-        sats: list[dict] = []
-
-        band = self._SECOND_BAND.get(type(meas).__name__)
-        if band is not None:
-            gnssid, sigid, prn_base = band
-            for sv in meas.inner_records:
-                n = sv.prn
-                if not 1 <= n <= 63:
-                    continue  # empty or padding slot
-                if hasattr(sv, 'azimuth_deg'):     # 0x1C5F v0x01
-                    az_deg, el_deg = sv.azimuth_deg, sv.elevation_deg
-                else:
-                    az_deg = math.degrees(sv.azimuth_rad)
-                    el_deg = math.degrees(sv.elevation_rad)
-                sat = {
-                    'PRN': prn_base + n,
-                    'gnssid': gnssid,
-                    'svid': n,
-                    'sigid': sigid,
-                    'ss': round(sv.cno_db_hz, 1),
-                    'used': False,
-                }
-                # A slot whose direction is not known yet logs az 0 / el -90
-                # (seen on EM9190 0x1C60); gpsd omits unknown az / el.
-                if el_deg > -89.9:
-                    sat['az'] = round(az_deg, 1)
-                    sat['el'] = round(el_deg, 1)
-                sats.append(sat)
-            return (gnssid, sigid), sats
-
-        if isinstance(meas, OemdreMeasurementReport):
-            gnssid = self._OEMDRE_SEQ_TO_GNSSID.get(meas.seq_num)
-            if gnssid is None:
-                return None  # Unknown constellation (L5 candidates): no change
-            for sv in meas.svs:
-                used = bool(sv.carrier_noise > 0
-                            and not (sv.measurement_status & (1 << 13)))
-                az_deg = sv.azimuth * 180.0 / math.pi
-                el_deg = sv.elevation * 180.0 / math.pi
-                sat: dict = {
-                    'PRN': sv.sv_id,
-                    'gnssid': gnssid,
-                    'az': round(az_deg, 1),
-                    'el': round(el_deg, 1),
-                    'ss': sv.carrier_noise * sv.cno_divisor,
-                    'used': used,
-                }
-                sats.append(sat)
-        else:
-            for sv in meas.svs:
-                used = bool(sv.carrier_noise > 0
-                            and not (sv.measurement_status & (1 << 13)))
-                az_deg = sv.azimuth * 180.0 / math.pi
-                el_deg = sv.elevation * 180.0 / math.pi
-                sat: dict = {
-                    'PRN': sv.sv_id,
-                    'az': round(az_deg, 1),
-                    'el': round(el_deg, 1),
-                    'ss': sv.carrier_noise * 0.1,
-                    'used': used,
-                }
-                # Include GLONASS frequency slot if present
-                if hasattr(sv, 'frequency_index'):
-                    sat['gnssid'] = self._GNSSID_GLONASS
-                    sat['freqid'] = sv.frequency_index
-                else:
-                    sat['gnssid'] = self._GNSSID_GPS
-                sats.append(sat)
-            from .gnss_packets import GlonassMeasurementReport
-            gnssid = (self._GNSSID_GLONASS
-                      if isinstance(meas, GlonassMeasurementReport)
-                      else self._GNSSID_GPS)
-
-        # One L1 source per constellation: 0x1477 and the OEM DRE GPS block
-        # describe the same signal, so the newer one replaces the older.
-        return (gnssid, None), sats

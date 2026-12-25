@@ -147,7 +147,7 @@ Quick reference for command-line invocation per tested or expected device config
 
 | Device | Host | Command |
 |--------|------|---------|
-| EG25-G | Raspberry Pi 5 (USB host) | `python3 diaggpsd.py --debug` |
+| EG25-G | Raspberry Pi 5 (USB host) | `python3 diaggpsd.py --diag-port /dev/ttyUSB0 --debug` |
 | RM500Q-AE | USB host (laptop) | `python3 diaggpsd.py --diag-port /dev/ttyUSB0 --debug` |
 | RM500Q-AE | USB host (bench, other modems enumerated first) | `python3 diaggpsd.py --diag-port /dev/ttyUSB5 --debug` |
 | FN980m | USB host | `python3 diaggpsd.py --diag-port /dev/ttyUSB0 --debug` |
